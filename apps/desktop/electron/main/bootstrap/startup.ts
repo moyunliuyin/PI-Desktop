@@ -1,4 +1,4 @@
-import { app, BrowserWindow, crashReporter, Menu, safeStorage } from "electron";
+import { app, BrowserWindow, crashReporter, Menu, powerMonitor, safeStorage } from "electron";
 import { createScheduledRunner } from "../runtime/scheduled-runner";
 import { onConfirmedQuit } from "./confirmed-quit";
 import {
@@ -33,6 +33,7 @@ import {
   type McpControlController,
   type McpControlInvokeInput,
 } from "../mcp-control";
+import { deliverControlRendererEvent } from "../session-open-activation";
 import type { ModelsDevCatalog } from "../models-dev-catalog";
 import type { AppUpdaterController } from "../updater";
 import type { HostProcess } from "../host-process";
@@ -94,6 +95,8 @@ export type StartupDependencies = {
    * be derived from the startup state alone.
    */
   isSessionBusy: (sessionId: string) => boolean;
+  isQuitting: () => boolean;
+  hasPendingTranscriptMessage?: (sessionId: string, messageId: string) => Promise<boolean>;
   getHost: () => HostProcess | null;
   getMainWindow: () => BrowserWindow | null;
   sendToRenderer: (channel: string, payload: unknown) => void;
@@ -120,9 +123,16 @@ export type StartupDependencies = {
   applyPreventScreenSleep: (settings?: { preventScreenSleep?: unknown } | null) => void;
   applyKeepAwakeWhileRunning: (settings?: { keepAwakeWhileRunning?: unknown } | null) => void;
   applyForegroundCacheWarming: (settings?: { foregroundCacheWarmingEnabled?: unknown } | null) => void;
+  /**
+   * Due autonomous goals (issue #1995); the scheduled runner's tick owns it so
+   * the app keeps a single timer.
+   */
+  resumeDueGoals?: () => Promise<unknown>;
   applyPluginLauncherShortcut: (keybindings?: KeybindingOverrides) => void;
   applyToggleWindowShortcut: (keybindings?: KeybindingOverrides) => void;
   ensureWindow: () => Promise<boolean>;
+  /** Reveal the main window for an explicit plugin session-open gesture. */
+  revealMainWindow: () => Promise<boolean>;
   bootHostStatus: (bootError: unknown) => unknown;
   flushPendingApplicationMenuCommands: () => void;
   getSidecar?: () => unknown;
@@ -251,7 +261,7 @@ export function registerApplicationStartup(deps: StartupDependencies): void {
       log: (level, message, data) =>
         logger.app("runtime", level, message, { data: formatRemoteLogData(data) }),
     });
-    // Every paired remote `pi-host` opens against the router this boot just
+    // Every paired remote `aiuo-host` opens against the router this boot just
     // created. An empty registry (default install with no user pairing) makes
     // this a full no-op — nothing connects, no backend registers, every
     // renderer call keeps hitting the local handler byte-for-byte.
@@ -273,6 +283,10 @@ export function registerApplicationStartup(deps: StartupDependencies): void {
         logger.app("runtime", level, message, { data: formatRemoteLogData(data) }),
     });
     setActiveRemoteHostsBoot(remoteHostsBoot);
+    // Sleep kills sockets without a close event; check them before the user does.
+    const wakeRemoteHosts = () => remoteHostsBoot.wake();
+    powerMonitor.on("resume", wakeRemoteHosts);
+    app.once("will-quit", () => powerMonitor.off("resume", wakeRemoteHosts));
     // Boot in the background: a slow or unreachable host must not delay the
     // first window. Failures for individual hosts are logged inside `open()`.
     void remoteHostsBoot.open().then((opened) => {
@@ -287,6 +301,11 @@ export function registerApplicationStartup(deps: StartupDependencies): void {
       channels: IPC.invoke,
       getHost,
       isSessionBusy,
+      isQuitting: deps.isQuitting,
+      onRequestIdle: (sessionId, turnId) => sendToRenderer(IPC.event.agentMessage, {
+        sessionId, turnId, ts: Date.now(), event: { type: "request_idle" },
+      }),
+      hasPendingTranscriptMessage: deps.hasPendingTranscriptMessage,
       onQueueChange: (event) => {
         sendToRenderer(IPC.event.agentQueueChanged, event);
         deps.onSessionQueueChange?.();
@@ -297,9 +316,16 @@ export function registerApplicationStartup(deps: StartupDependencies): void {
       invoke: invokeIpc,
       channels: IPC.invoke,
       invokeSessionCollaboration: deps.invokeSessionCollaboration,
-      onOperationComplete: async (operation, result, args, source) => {
+      onOperationComplete: async (operation, result, args, source, userGesture) => {
         const event = mcpControlRendererEvent(operation, result, args, source);
-        if (event) sendToRenderer(IPC.event.sessionsChanged, event);
+        await deliverControlRendererEvent({
+          event,
+          operationId: operation.id,
+          source,
+          userGesture,
+          revealMainWindow: deps.revealMainWindow,
+          send: (rendererEvent) => sendToRenderer(IPC.event.sessionsChanged, rendererEvent),
+        });
       },
     });
     state.desktopControl = control;
@@ -323,6 +349,7 @@ export function registerApplicationStartup(deps: StartupDependencies): void {
     const scheduledRunner = createScheduledRunner({
       getHost,
       execute: (id) => invokeIpc(IPC.invoke.scheduledExecute, [id, true]),
+      ...(deps.resumeDueGoals ? { resumeGoals: deps.resumeDueGoals } : {}),
       report: (error) => logger.app("runtime", "warn", "scheduled task dispatch failed", { data: String(error) }),
     });
     scheduledRunner.start();

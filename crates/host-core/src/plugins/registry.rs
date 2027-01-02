@@ -25,12 +25,6 @@ pub struct PluginManager {
     pub(crate) bundled_ids: BTreeSet<String>,
     /// Catalog channel pinned by app settings.
     pub(crate) market_channel: MarketChannel,
-    /// Cancel token of the install currently running, when one is.
-    ///
-    /// The renderer's cancel action flips it and the download loop reads it.
-    /// Only one install runs at a time — the RPC that starts one holds the
-    /// state lock — so a single slot is enough.
-    pub(crate) install_cancel: Option<CancelToken>,
     /// Locale a row's display fields are resolved against.
     ///
     /// The desktop shell owns the app language — `settings.language`, or the
@@ -53,7 +47,6 @@ impl PluginManager {
             runtime: Vec::new(),
             bundled_ids: BTreeSet::new(),
             market_channel,
-            install_cancel: None,
             locale: "en".into(),
         };
         let _ = mgr.ensure_dirs();
@@ -105,7 +98,7 @@ impl PluginManager {
                     Err(_) => continue,
                 };
                 let previous = self.runtime.iter().find(|p| p.id == manifest.id);
-                let now = Utc::now().to_rfc3339();
+                let now = utc_now();
                 let enabled = previous
                     .map(|p| p.enabled)
                     .unwrap_or(manifest.enabled_by_default.unwrap_or(true));
@@ -141,6 +134,8 @@ impl PluginManager {
                     ui: manifest.ui.clone(),
                     fs: manifest.fs.clone(),
                     settings: derive_settings(&manifest),
+                    context_strategy_ids: manifest.context_strategy_ids(),
+                    provides_session_context: manifest.provides_session_context(),
                     i18n: manifest.i18n.clone(),
                 });
             }
@@ -299,6 +294,8 @@ impl PluginManager {
                 continue;
             };
             plugin.settings = derive_settings(&manifest);
+            plugin.context_strategy_ids = manifest.context_strategy_ids();
+            plugin.provides_session_context = manifest.provides_session_context();
             plugin.i18n = manifest.i18n.clone();
         }
         Ok(())
@@ -328,7 +325,7 @@ impl PluginManager {
         let path = PathBuf::from(plugin_path);
         let manifest = Self::read_manifest(&path)?;
         self.ensure_storage_identity_free(&manifest.id)?;
-        let now = Utc::now().to_rfc3339();
+        let now = utc_now();
         let summary = PluginSummary {
             id: manifest.id.clone(),
             name: manifest.name.clone(),
@@ -353,6 +350,8 @@ impl PluginManager {
             ui: manifest.ui.clone(),
             fs: manifest.fs.clone(),
             settings: derive_settings(&manifest),
+            context_strategy_ids: manifest.context_strategy_ids(),
+            provides_session_context: manifest.provides_session_context(),
             i18n: manifest.i18n.clone(),
         };
         self.upsert_summary(summary)
@@ -366,7 +365,7 @@ impl PluginManager {
             } else {
                 "disabled".into()
             };
-            plugin.updated_at = Some(Utc::now().to_rfc3339());
+            plugin.updated_at = Some(utc_now());
             let out = plugin.localized(&self.locale);
             self.save()?;
             return Ok(Some(out));
@@ -379,7 +378,7 @@ impl PluginManager {
     pub fn set_scope(&mut self, id: &str, scope: ActivationScope) -> Result<Option<PluginSummary>> {
         if let Some(plugin) = self.runtime.iter_mut().find(|p| p.id == id) {
             plugin.scope = scope.normalized();
-            plugin.updated_at = Some(Utc::now().to_rfc3339());
+            plugin.updated_at = Some(utc_now());
             let out = plugin.localized(&self.locale);
             self.save()?;
             return Ok(Some(out));
@@ -390,7 +389,7 @@ impl PluginManager {
     pub fn set_auto_update(&mut self, id: &str, enabled: bool) -> Result<Option<PluginSummary>> {
         if let Some(plugin) = self.runtime.iter_mut().find(|p| p.id == id) {
             plugin.auto_update = Some(enabled);
-            plugin.updated_at = Some(Utc::now().to_rfc3339());
+            plugin.updated_at = Some(utc_now());
             let out = plugin.localized(&self.locale);
             self.save()?;
             return Ok(Some(out));
@@ -445,7 +444,7 @@ impl PluginManager {
                     plugin.permissions.push(perm);
                 }
             }
-            plugin.updated_at = Some(Utc::now().to_rfc3339());
+            plugin.updated_at = Some(utc_now());
             let out = plugin.localized(&self.locale);
             self.save()?;
             return Ok(Some(out));
@@ -462,7 +461,7 @@ impl PluginManager {
             plugin
                 .permissions
                 .retain(|p| !permissions.iter().any(|x| x == p));
-            plugin.updated_at = Some(Utc::now().to_rfc3339());
+            plugin.updated_at = Some(utc_now());
             let out = plugin.localized(&self.locale);
             self.save()?;
             return Ok(Some(out));

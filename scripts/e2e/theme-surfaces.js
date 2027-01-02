@@ -1,6 +1,6 @@
 /** Real CSS cascade probe; fixture classes use the built app's complete stylesheet. */
 // Built-in sRGB paint; the settings rail shares the sidebar's opaque fallback.
-const DEFAULT_RGBA = {"light":{"rail":[243,243,243,255],"search":[255,255,255,255],"active":[224,224,225,255],"knob":[255,255,255,255],"composer":[255,255,255,255],"pluginSearch":[243,243,243,255],"capabilitySearch":[243,243,243,255],"pluginFocus":[255,255,255,255],"capabilityFocus":[255,255,255,255],"scrim":[25,29,32,71],"modalVeil":[25,28,31,82],"toolRow":[51,51,51,5],"toolRowPlain":[51,51,51,5],"toolRowError":[51,51,51,5],"codeHead":[28,28,28,9],"mermaidCanvas":[255,255,255,255],"thinkingCode":[240,240,240,255],"sendDisabled":[142,142,144,255],"kbd":[26,26,26,20]},"dark":{"rail":[0,0,0,255],"search":[33,33,33,255],"active":[255,255,255,26],"knob":[24,24,24,255],"composer":[33,33,33,245],"pluginSearch":[255,255,255,13],"capabilitySearch":[255,255,255,13],"pluginFocus":[255,255,255,18],"capabilityFocus":[255,255,255,18],"scrim":[0,0,0,115],"modalVeil":[24,24,24,199],"toolRow":[255,255,255,9],"toolRowPlain":[0,0,0,0],"toolRowError":[255,99,99,18],"codeHead":[255,255,255,10],"mermaidCanvas":[35,35,35,255],"thinkingCode":[255,255,255,11],"sendDisabled":[255,255,255,46],"kbd":[255,255,255,20]}};
+const DEFAULT_RGBA = {"light":{"rail":[243,243,243,255],"search":[255,255,255,255],"active":[197,198,199,255],"knob":[255,255,255,255],"composer":[255,255,255,255],"pluginSearch":[243,243,243,255],"capabilitySearch":[243,243,243,255],"pluginFocus":[255,255,255,255],"capabilityFocus":[255,255,255,255],"scrim":[25,29,32,71],"modalVeil":[25,28,31,82],"toolRow":[51,51,51,5],"toolRowPlain":[51,51,51,5],"toolRowError":[51,51,51,5],"codeHead":[28,28,28,9],"mermaidCanvas":[255,255,255,255],"thinkingCode":[240,240,240,255],"sendDisabled":[142,142,144,255],"kbd":[26,26,26,20]},"dark":{"rail":[0,0,0,255],"search":[33,33,33,255],"active":[255,255,255,53],"knob":[24,24,24,255],"composer":[33,33,33,245],"pluginSearch":[255,255,255,13],"capabilitySearch":[255,255,255,13],"pluginFocus":[255,255,255,18],"capabilityFocus":[255,255,255,18],"scrim":[0,0,0,115],"modalVeil":[24,24,24,199],"toolRow":[255,255,255,9],"toolRowPlain":[0,0,0,0],"toolRowError":[255,99,99,18],"codeHead":[255,255,255,10],"mermaidCanvas":[35,35,35,255],"thinkingCode":[255,255,255,11],"sendDisabled":[255,255,255,46],"kbd":[255,255,255,20]}};
 const DEFAULT_SHADOWS = {"light":{"knob":"rgba(0, 0, 0, 0.22) 0px 1px 2px 0px","composer":"rgba(0, 0, 0, 0.04) 0px 3px 7.5px 0px, rgba(0, 0, 0, 0.05) 0px 0px 20px 0px","pluginFocus":"oklab(0.22559 -0.00131416 -0.00642684 / 0.35) 0px 0px 0px 1px","capabilityFocus":"oklab(0.22559 -0.00131416 -0.00642684 / 0.35) 0px 0px 0px 1px"},"dark":{"knob":"rgba(0, 0, 0, 0.16) 0px 1px 2px 0px","composer":"rgba(0, 0, 0, 0.04) 0px 3px 7.5px 0px, rgba(0, 0, 0, 0.05) 0px 0px 20px 0px","pluginFocus":"oklab(0.999994 0.0000455678 0.0000200868 / 0.45) 0px 0px 0px 1px","capabilityFocus":"oklab(0.999994 0.0000455678 0.0000200868 / 0.45) 0px 0px 0px 1px"}};
 /**
  * Surface entries are `[selector, token]` for a surface the token fills,
@@ -139,7 +139,12 @@ globalThis.themeSurfacesProbe = async (theme, custom) => {
       if (channel === "pinned") continue;
       const effectiveToken = id === "composer" && theme === "light" ? "--ds-bg-composer" : token;
       const measured = channel === "ink" ? values[id].inkRgba : values[id].rgba;
-      if (String(measured) !== String(rgba(customColors[effectiveToken]))) failures.push(`${id} ignores ${token}`);
+      // D684 tints the selected row with the palette accent, even when the
+      // theme overrides the underlying navigation token.
+      const expected = id === "active"
+        ? `color-mix(in oklab, ${theme === "light" ? "#1a1c1f" : "#fff"} 12%, ${customColors[token]})`
+        : customColors[effectiveToken];
+      if (String(measured) !== String(rgba(expected))) failures.push(`${id} ignores ${token}`);
     }
     for (const id of ["pluginFocus", "capabilityFocus"]) {
       if (String(values[id].rgba) !== String(rgba(customColors["--ds-field-inset-focus-bg"]))) failures.push(`${id} ignores focus token`);
@@ -156,38 +161,56 @@ globalThis.themeSurfacesProbe = async (theme, custom) => {
     elevatedRgba: rgba(getComputedStyle(document.documentElement).getPropertyValue("--ds-bg-elevated-primary").trim()) };
 };
 
-// D624 replaced the opaque dock band with a mask on the transcript scrollport,
-// so this mode asserts the occlusion regression from both ends and needs
-// neither the theme-surface table nor the keyboard-focus checks: the dock must
-// paint nothing, and `.thread-scroll` must fade its content out across the
-// reserve `.thread-content` holds below the Composer's measured height.
+// Built-in solid themes fade transcript rows via `.composer-dock-docked::before`
+// so `.thread-scroll` avoids a full-viewport offscreen render pass on every
+// scroll/streaming frame. Plugin themes (`data-plugin-theme`) hide that scrim
+// and keep `.thread-scroll`'s two-stop mask (issue #728, D624).
 globalThis.themeDockMaskProbe = async (theme, custom) => {
   const failures = [];
   const root = document.documentElement;
+  root.dataset.theme = theme;
+  if (custom) root.dataset.pluginTheme = "plugin:test:custom";
+  else delete root.dataset.pluginTheme;
+  await settle();
+  const dockEl = document.querySelector(".composer-dock-docked");
   const dock = sample(".composer-dock-docked");
   if (dock.rgba[3] !== 0) failures.push("dock paints a backing band again");
+  const scrimStyle = getComputedStyle(dockEl, "::before");
   const scroller = document.querySelector(".thread-scroll");
   const previous = root.style.getPropertyValue("--composer-dock-height");
   const masks = [];
-  for (const height of [120, 200]) {
-    root.style.setProperty("--composer-dock-height", `${height}px`);
-    await settle();
+  if (!custom) {
     const style = getComputedStyle(scroller);
     const image = style.maskImage !== "none" ? style.maskImage : style.webkitMaskImage;
-    // Stop positions are authored as `calc(100% - <height>px - 16px)`; read how
-    // far each one sits above the scrollport's bottom edge.
-    const offsets = [...image.matchAll(/calc\(100%((?:\s*[+-]\s*[\d.]+px)+)\)/g)].map((match) =>
-      -[...match[1].matchAll(/([+-])\s*([\d.]+)px/g)].reduce(
-        (total, [, sign, value]) => total + (sign === "-" ? -1 : 1) * Number(value),
-        0,
-      ),
-    );
-    masks.push({ height, image, offsets });
-    if (offsets.length !== 2) failures.push(`transcript mask is not a two-stop fade at ${height}px: ${image}`);
-    else if (String(offsets) !== String([height + 16, height - 2]))
-      failures.push(`transcript mask ignores --composer-dock-height at ${height}px: ${offsets}`);
+    if (image !== "none") failures.push(`built-in theme applies full-viewport scroller mask: ${image}`);
+    if (scrimStyle.display === "none" || !scrimStyle.backgroundImage.includes("linear-gradient")) {
+      failures.push(`built-in theme missing bottom dock fade scrim: display=${scrimStyle.display} bg=${scrimStyle.backgroundImage}`);
+    }
+  } else {
+    if (scrimStyle.display !== "none") {
+      failures.push(`plugin theme kept opaque dock scrim: display=${scrimStyle.display}`);
+    }
+    for (const height of [120, 200]) {
+      root.style.setProperty("--composer-dock-height", `${height}px`);
+      await settle();
+      const style = getComputedStyle(scroller);
+      const image = style.maskImage !== "none" ? style.maskImage : style.webkitMaskImage;
+      // Stop positions are authored as `calc(100% - <height>px - 16px)`; read how
+      // far each one sits above the scrollport's bottom edge.
+      const offsets = [...image.matchAll(/calc\(100%((?:\s*[+-]\s*[\d.]+px)+)\)/g)].map((match) =>
+        -[...match[1].matchAll(/([+-])\s*([\d.]+)px/g)].reduce(
+          (total, [, sign, value]) => total + (sign === "-" ? -1 : 1) * Number(value),
+          0,
+        ),
+      );
+      masks.push({ height, image, offsets });
+      if (offsets.length !== 2) failures.push(`transcript mask is not a two-stop fade at ${height}px: ${image}`);
+      else if (String(offsets) !== String([height + 16, height - 2]))
+        failures.push(`transcript mask ignores --composer-dock-height at ${height}px: ${offsets}`);
+    }
   }
   if (previous) root.style.setProperty("--composer-dock-height", previous);
   else root.style.removeProperty("--composer-dock-height");
+  delete root.dataset.pluginTheme;
   return { ok: failures.length === 0, theme, custom, dock, masks, failures };
 };

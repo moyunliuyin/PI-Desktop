@@ -149,6 +149,7 @@ test("packaging keeps only shipped locales and excludes non-runtime artifacts", 
     "es",
     "fr",
     "ko",
+    "ja",
     "pt-BR",
     "pt_BR",
   ]);
@@ -194,7 +195,7 @@ test("packaging keeps only shipped locales and excludes non-runtime artifacts", 
   // in agent-runtime-bundle-package.test.mjs.
   assert.deepEqual(packageJson.build.extraResources, [
     {
-      from: "build/icon.png",
+      from: "build/tray-icon.png",
       to: "tray-icon.png",
     },
     {
@@ -341,7 +342,7 @@ test("main output is minified without renaming and shares one Pi SDK copy", () =
   assert.match(mainConfig, /minify:\s*"esbuild"/);
   // Packaged builds ship no source maps; identifiers keep stack traces readable.
   assert.match(mainConfig, /minifyIdentifiers:\s*false/);
-  assert.match(mainConfig, /plugins:\s*\[dedupeMainPackages\(\)\]/);
+  assert.match(mainConfig, /plugins:\s*\[dedupeMainPackages\(\)[,\]]/);
   assert.match(
     viteConfigSource,
     /MAIN_SHARED_PACKAGES = \["@earendil-works\/pi-ai", "typebox"\]/,

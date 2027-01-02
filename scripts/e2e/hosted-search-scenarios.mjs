@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { OfflineSidecar, fixtureHost } from "./hosted-search-sidecar.mjs";
+import { OfflineSidecar, fixtureHost, fixtureRestoreContext } from "./hosted-search-sidecar.mjs";
 import { assertReplay, functionResult, providerConfig, SEARCH_ITEM, startProvider } from "./hosted-search-provider.mjs";
 
 function parameters(baseUrl, dir, sessionId, projectPath = dir) {
@@ -62,9 +62,10 @@ async function scenario(bundle, root, name, timeoutMs, handler, run) {
   }
 }
 
-export async function runScenarios(bundle, root, timeoutMs, report, loadInstructionChain) {
+export async function runScenarios(bundle, root, timeoutMs, report, loadInstructionChain, onlyScenario) {
   const results = [];
   const run = async (...args) => {
+    if (onlyScenario && args[0] !== onlyScenario) return;
     const result = await scenario(bundle, root, args[0], timeoutMs, ...args.slice(1));
     results.push(result);
     report(result);
@@ -103,10 +104,78 @@ export async function runScenarios(bundle, root, timeoutMs, report, loadInstruct
       assert.equal(provider.requests.length, failures + 4);
       assert.equal(sidecar.hostCalls.filter((call) => call.method === "tools.execute").length, 1,
         "the corrected tool must execute once across three Continue prompts");
-      assert.equal(sidecar.hostCalls.filter((call) => call.method === "session.get").length, 1,
+      assert.equal(sidecar.hostCalls.filter((call) => call.method === "session.restoreContext").length, 1,
         "Continue must recover the reused runtime without a restart");
     });
   }
+
+  await run("oversized-call-id-live-restore", (body, requests) => {
+    const calls = body.input.filter((item) => item.type === "function_call");
+    const outputs = body.input.filter((item) => item.type === "function_call_output");
+    assert.ok([...calls, ...outputs].every((item) => item.call_id.length <= 64),
+      `Responses rejects call_id longer than 64 characters; got ${Math.max(0, ...[...calls, ...outputs].map((item) => item.call_id.length))}`);
+    assert.equal(new Set(calls.map((item) => item.call_id)).size, calls.length);
+    assert.deepEqual(outputs.map((item) => item.call_id), calls.map((item) => item.call_id));
+    if (requests.length === 1 || requests.length === 3) {
+      const callId = "call_" + "x".repeat(78) + (requests.length === 1 ? "1" : "2");
+      assert.equal(callId.length, 84);
+      return { tool: { name: "Read", args: { path: "nested/fixture.txt" }, callId } };
+    }
+    assert.match(functionResult(body, "Read"), /OFFLINE_READ_RESULT/);
+    assert.equal(calls.length, requests.length === 2 ? 1 : 2);
+    assert.ok(calls.every((item) => item.id === undefined), "renamed calls must not retain the original server item id");
+    if (requests.length > 2) {
+      const first = requests[1].input.find((item) => item.type === "function_call");
+      assert.equal(calls[0].call_id, first.call_id, "alias remains stable across continuation and restart");
+    }
+    return { text: "OVERSIZED_CALL_RECOVERED" };
+  }, async ({ provider, start, dir }) => {
+    const first = await start("before-restart");
+    const params = parameters(provider.baseUrl, dir, "oversized-call");
+    await first.prompt(params, "Read the offline fixture.");
+    assertText(first, "OVERSIZED_CALL_RECOVERED");
+    await first.prompt(params, "Read it again.");
+    assertText(first, "OVERSIZED_CALL_RECOVERED");
+    const history = [];
+    const turns = new Set();
+    const pending = new Map();
+    // The desktop caller persists tool_end as a UiMessage, not as message_end.
+    // Reconstruct that host-owned row from real emitted events in order, using
+    // the same fields as runtime/event-persistence.ts, without a live database.
+    for (const { event, turnId, ts } of first.events) {
+      if (turnId && !turns.has(turnId)) {
+        turns.add(turnId);
+        const user = first.messages.get(`${turnId}-user`);
+        if (user) history.push(user);
+      }
+      if (event.type === "message_end") history.push(event.message);
+      if (event.type === "tool_start") pending.set(event.toolCallId, { event, ts });
+      if (event.type === "tool_end") {
+        const start = pending.get(event.toolCallId);
+        assert.ok(start, "tool end must have its actual start event");
+        pending.delete(event.toolCallId);
+        history.push({
+          id: event.toolCallId, role: "tool", content: JSON.stringify(event.result),
+          createdAt: new Date(start.ts).toISOString(), status: "complete",
+          toolCallId: event.toolCallId, toolName: start.event.toolName, toolArgs: start.event.args,
+          toolResult: event.result, toolStatus: event.isError ? "error" : "success", isError: event.isError,
+        });
+      }
+    }
+    assert.equal(pending.size, 0);
+    assert.equal(first.hostCalls.filter((call) => call.method === "tools.execute").length, 2);
+    assert.equal(history.filter((message) => message.role === "tool" && message.toolCallId?.split("|")[0].length === 84).length, 2,
+      "the real persisted tool rows keep their original identities");
+    const historyPath = join(dir, "ui-history.json");
+    await writeFile(historyPath, JSON.stringify(history, null, 2));
+    await first.stop();
+    const restored = JSON.parse(await readFile(historyPath, "utf8"));
+    const second = await start("after-restart", fixtureHost({ history: restored }));
+    await second.prompt(params, "Continue the saved conversation.");
+    assertText(second, "OVERSIZED_CALL_RECOVERED");
+    assert.equal(second.hostCalls.filter((call) => call.method === "tools.execute").length, 0, "restore must not rerun completed tools");
+    assert.equal(provider.requests.length, 5);
+  });
 
   await run("search-next-prompt", (body, requests) => {
     if (requests.length === 1) return { search: true, text: "SEARCH_FINISHED" };
@@ -123,7 +192,7 @@ export async function runScenarios(bundle, root, timeoutMs, report, loadInstruct
     await sidecar.prompt(params, "NEW_USER_PROMPT: use the previous search.");
     assertText(sidecar, "FOLLOWUP_FINISHED");
     assert.equal(provider.requests.length, 2);
-    assert.equal(sidecar.hostCalls.filter((call) => call.method === "session.get").length, 1,
+    assert.equal(sidecar.hostCalls.filter((call) => call.method === "session.restoreContext").length, 1,
       "same-config next prompt must reuse the live runtime, not restore history");
   });
 
@@ -285,7 +354,7 @@ export async function runScenarios(bundle, root, timeoutMs, report, loadInstruct
     const second = await start("after-restart", fixtureHost({ history: restored }));
     await second.prompt(params, "RESTORED_USER_PROMPT: continue using the saved search.");
     assertText(second, "RESTORED_SEARCH_CONTINUED");
-    assert.equal(second.hostCalls.filter((call) => call.method === "session.get").length, 1);
+    assert.equal(second.hostCalls.filter((call) => call.method === "session.restoreContext").length, 1);
     assert.equal(provider.requests.length, 2);
   });
   await run("invalid-search-container", () => {
@@ -299,8 +368,8 @@ export async function runScenarios(bundle, root, timeoutMs, report, loadInstruct
     // Serve the malformed row to the failing session only: the recovery prompt
     // below opens a clean session that must still be able to run.
     const fixture = fixtureHost({ history: [] });
-    const host = (method, params) => method === "session.get" && params.id === "invalid-history"
-      ? { session: { id: params.id, messages: history } }
+    const host = (method, params) => method === "session.restoreContext" && params.id === "invalid-history"
+      ? fixtureRestoreContext({ messages: history }, params)
       : fixture(method, params);
     const sidecar = await start("runtime", host);
     const healthBefore = await sidecar.call("sidecar.health");
@@ -320,13 +389,13 @@ export async function runScenarios(bundle, root, timeoutMs, report, loadInstruct
     // re-serialising the harness-side array proves nothing about the child's
     // memory. What this harness can observe is the Host surface: a rejected
     // restore may only read the session through the runtime constructor's
-    // session.get, and may not call any other Host method. In-memory
+    // session.restoreContext, and may not call any other Host method. In-memory
     // immutability of the restored copy is covered by the source replay
     // tests, not here.
     const restoreCalls = sidecar.hostCalls.slice();
-    assert.deepEqual(restoreCalls.filter((call) => call.method !== "session.get"), [],
+    assert.deepEqual(restoreCalls.filter((call) => call.method !== "session.restoreContext"), [],
       "a rejected restore must not issue persistence-mutating Host RPCs");
-    assert.equal(restoreCalls.filter((call) => call.method === "session.get").length, 1,
+    assert.equal(restoreCalls.filter((call) => call.method === "session.restoreContext").length, 1,
       "restore must read the session exactly once before rejecting");
     const healthAfter = await sidecar.call("sidecar.health");
     assert.equal(healthAfter.ok, true, "invalid history must not terminate the process");
@@ -361,8 +430,8 @@ export async function runScenarios(bundle, root, timeoutMs, report, loadInstruct
       ] },
     }];
     const fixture = fixtureHost({ history: [] });
-    const host = (method, params) => method === "session.get" && params.id === "invalid-history"
-      ? { session: { id: params.id, messages: history } }
+    const host = (method, params) => method === "session.restoreContext" && params.id === "invalid-history"
+      ? fixtureRestoreContext({ messages: history }, params)
       : fixture(method, params);
     const sidecar = await start("runtime", host);
     await sidecar.prompt(parameters(provider.baseUrl, dir, "invalid-history"), "Continue the restored history.");
@@ -371,5 +440,6 @@ export async function runScenarios(bundle, root, timeoutMs, report, loadInstruct
     const health = await sidecar.call("sidecar.health");
     assert.equal(health.ok, true, "a degraded stored record must not terminate the process");
   });
+  assert.ok(results.length > 0, `Unknown scenario: ${onlyScenario}`);
   return results;
 }

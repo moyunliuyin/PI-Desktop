@@ -11,6 +11,7 @@
 import type { AgentTool, AgentToolResult } from "@earendil-works/pi-agent-core";
 import type { CodemodeTool } from "@earendil-works/pi-codemode";
 import { renderToolSample, toCodemodeIdentifier } from "@earendil-works/pi-codemode/declarations";
+import { discover, type DiscoveryTool } from "@earendil-works/pi-codemode/discovery";
 import { CodemodeSourceError, parseCodemodeSource } from "@earendil-works/pi-codemode/source";
 import { Type } from "typebox";
 import { CODEMODE_LIMITS, CODEMODE_TOOL_NAME } from "./limits.js";
@@ -46,7 +47,7 @@ export type CodemodeToolOptions = {
 function description(models: boolean): string {
   return [
     "Run JavaScript in an isolated QuickJS sandbox to batch, chain, or filter tool calls locally, so only the final result enters the conversation. `code` is the body of an async function: top-level `await` and `return` work. There is no Node API, filesystem, network, timer, or module access.",
-    "- `await tools.<Name>(args)` runs one of the tools currently available to you through the normal permission and approval flow. It resolves to the tool's text result and rejects with an Error on failure. On-demand tools must be activated with ToolSearch before a script can call them. `ALL_TOOLS` lists callable tools; `await searchTools(query)` finds them and `await describeTool(name)` shows a tool's arguments.",
+    "- `await tools.<Name>(args)` runs a callable tool through the normal permission and approval flow. It rejects with an Error on failure. Read (`content` is the plain file text), Glob, Grep (`matches`), Bash (`stdout`), Write and Edit resolve to objects; other tools resolve to their text. On-demand tools must be activated with ToolSearch first. Use `await api(name, ...)` for signatures or `await api({ query })` to search. `ALL_TOOLS` lists callable tools.",
     "- Read, Glob, and Grep calls may overlap (for example with `Promise.all`); every other tool runs one call at a time.",
     "- `text(value)`, `console.log(...)`, `image(dataUrl)`, and `return value` produce output; `exit()` ends the script early. Calls still running when the script ends are cancelled.",
     ...(models ? ["- `await models.list()`, `await models.complete({ prompt, system?, maxOutputTokens? })`, `await models.classify({ state, questions })` and `await models.generateImages(args)` reach this session's auxiliary models when they are configured."] : []),
@@ -55,13 +56,19 @@ function description(models: boolean): string {
   ].join("\n");
 }
 
-function sample(tool: AgentTool): string {
-  return renderToolSample({
+export function scriptSignature(tool: AgentTool, resultSchema?: Record<string, unknown>): string {
+  return renderToolSample(declaration(tool, resultSchema));
+}
+
+function declaration(tool: AgentTool, resultSchema?: Record<string, unknown>): DiscoveryTool {
+  return {
     name: tool.name,
-    description: tool.description,
+    // The shared text steers direct calls away from the exact-text form.
+    description: tool.name === "Edit" && resultSchema
+      ? `${tool.description} In scripts, \`old_string\` with \`new_string\` may replace \`tag\` and \`ops\`.` : tool.description,
     inputSchema: tool.parameters as Record<string, unknown>,
-    outputSchema: (tool.outputSchema as Record<string, unknown> | undefined) ?? { type: "string" },
-  });
+    outputSchema: (tool.outputSchema as Record<string, unknown> | undefined) ?? resultSchema ?? { type: "string" },
+  };
 }
 
 function clamp(value: number | undefined, fallback: number, max: number): number {
@@ -79,9 +86,9 @@ export function createCodemodeTool(options: CodemodeToolOptions): AgentTool<Retu
     execute: async (toolCallId, params, signal, onUpdate) => {
       const startedAt = performance.now();
       const elapsed = () => performance.now() - startedAt;
-      const fail = (reason: string): AgentToolResult<CodemodeDetails> => ({
+      const fail = (reason: string, errorKind?: string): AgentToolResult<CodemodeDetails> => ({
         content: formatNotStarted(reason, elapsed()),
-        details: { calls: [], complete: true, status: "failed" },
+        details: { calls: [], complete: true, status: "failed", ...(errorKind ? { errorKind } : {}) },
         isError: true,
       });
       const raw = (params as { code?: unknown }).code;
@@ -99,6 +106,10 @@ export function createCodemodeTool(options: CodemodeToolOptions): AgentTool<Retu
       const timeoutMs = clamp(parsed.options.timeoutMs, CODEMODE_LIMITS.defaultTimeoutMs, CODEMODE_LIMITS.maxTimeoutMs);
       const maxOutputTokens = clamp(parsed.options.maxOutputTokens, CODEMODE_LIMITS.defaultMaxOutputTokens, CODEMODE_LIMITS.maxOutputTokens);
 
+      // Loaded with the first script to keep it out of the sidecar entry.
+      const { hostResultSchema, hostResultValue } = await import("./host-results.js");
+      const signature = (tool: AgentTool) => scriptSignature(tool, hostResultSchema(tool.name));
+
       const publish = () => {
         const snapshot = recorder.snapshot();
         onUpdate?.({ content: [], details: { ...snapshot, status: "running" } });
@@ -110,16 +121,18 @@ export function createCodemodeTool(options: CodemodeToolOptions): AgentTool<Retu
       const runNested = async (name: string, args: unknown, callSignal: AbortSignal): Promise<unknown> => {
         const tool = byName.get(name);
         if (terminate) throw new Error("A previous call ended this turn; no further calls run.");
-        const outcome = await options.runner.run(toolCallId, name, args, recorder, callSignal);
+        if (!tool) throw new Error(`Tool ${name} is not in this script’s snapshot.`);
+        const outcome = await options.runner.run(toolCallId, tool, args, recorder, callSignal);
         if (outcome.terminate) {
           terminate = true;
           options.onTerminate?.(toolCallId);
         }
-        return scriptValueOf(tool, outcome);
+        const value = scriptValueOf(tool, outcome);
+        return typeof value === "string" ? hostResultValue(name, value) : value;
       };
       const tools: CodemodeTool[] = callable.map((tool) => ({
         name: tool.name,
-        description: sample(tool),
+        description: signature(tool),
         execute: (args, context) => runNested(tool.name, args, context.signal),
       }));
       const describe: CodemodeTool = {
@@ -128,7 +141,7 @@ export function createCodemodeTool(options: CodemodeToolOptions): AgentTool<Retu
         execute: (name) => {
           if (typeof name !== "string") throw new Error("describeTool() expects a tool name.");
           const tool = callable.find((candidate) => candidate.name === name || toCodemodeIdentifier(candidate.name) === name);
-          return tool ? sample(tool) : undefined;
+          return tool ? signature(tool) : undefined;
         },
       };
       const search: CodemodeTool = {
@@ -146,7 +159,13 @@ export function createCodemodeTool(options: CodemodeToolOptions): AgentTool<Retu
             .map((tool) => ({ name: toCodemodeIdentifier(tool.name), description: tool.description.split("\n")[0] }));
         },
       };
+      const api: CodemodeTool = {
+        name: "api",
+        spread: true,
+        execute: (args) => discover({ tools: callable.map((tool) => declaration(tool, hostResultSchema(tool.name))), namespaces: [] }, "api", Array.isArray(args) ? args : []),
+      };
       const globals = [
+        api,
         describe,
         search,
         ...createModelGlobals({
@@ -177,7 +196,7 @@ export function createCodemodeTool(options: CodemodeToolOptions): AgentTool<Retu
         if (!run.started) {
           return fail(run.reason === "aborted"
             ? "Script aborted before a sandbox worker was free."
-            : `No codemode worker became free within ${Math.round(Math.min(timeoutMs, CODEMODE_LIMITS.workerWaitMs) / 1000)} seconds. Retry after other scripts finish.`);
+            : `No codemode worker became free within ${Math.round(Math.min(timeoutMs, CODEMODE_LIMITS.workerWaitMs) / 1000)} seconds. Retry after other scripts finish.`, run.reason);
         }
         recorder.cancelRunning();
         const { result } = run;

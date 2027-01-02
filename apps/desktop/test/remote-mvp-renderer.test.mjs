@@ -14,11 +14,11 @@ const output = join(temp, "fixture.mjs");
 await build({
   stdin: { contents: `
     export { api } from './apps/desktop/src/lib/api';
-    export { createRemoteHostWorkflow } from './apps/desktop/src/lib/remote-host-workflow';
+    export { createRemoteHostWorkflow } from './apps/desktop/test/fixtures/remote-host-workflow';
     export { subscribeRemoteInteractions } from './apps/desktop/src/lib/remote-interactions';
     import { useAppStore } from './apps/desktop/src/stores/app-store';
     export { useAppStore };
-    export { selectRemoteSession as selectRemote } from './apps/desktop/src/components/settings/RemoteHostSessions';
+    export { selectRemoteSession as selectRemote } from './apps/desktop/test/fixtures/RemoteHostSessions';
     export { sessionAllows, safeSessionSummary } from './apps/desktop/src/lib/remote-session-safety';
     export { sessionMatchesProject, projectPathsForNewSessions } from './apps/desktop/src/lib/sidebar-session-groups';
     export { visibleSettingsNav } from './apps/desktop/src/lib/settings-search';
@@ -27,18 +27,17 @@ await build({
     import { renderToStaticMarkup } from 'react-dom/server';
     import i18n from 'i18next';
     import { initReactI18next } from 'react-i18next';
-    import { remoteEn } from './apps/desktop/src/locales/remote';
-    import { RemoteHostSessions } from './apps/desktop/src/components/settings/RemoteHostSessions';
+    import { loadRendererResources } from './apps/desktop/src/lib/renderer-catalogs';
+    import { RemoteHostSessions } from './apps/desktop/test/fixtures/RemoteHostSessions';
     import { ChatSurface } from './apps/desktop/src/components/ChatSurface';
-    import { catalogs } from '@pi-desktop/i18n';
     export async function render(kind, props) {
-      await i18n.use(initReactI18next).init({lng:'en', fallbackLng:'en', resources:{en:{remote:remoteEn, translation:catalogs.en}}, interpolation:{escapeValue:false}});
+      await i18n.use(initReactI18next).init({lng:'en', fallbackLng:'en', resources:await loadRendererResources('en'), interpolation:{escapeValue:false}});
       Object.assign(useAppStore.getInitialState(), useAppStore.getState(), kind === 'host' ? {} : {sessions:[props.session], activeSessionId:props.session.id, retainedSessionIds:[props.session.id], messages:[]});
       return renderToStaticMarkup(React.createElement(kind === 'host' ? RemoteHostSessions : ChatSurface, kind === 'host' ? props : {}));
     }
   `, resolveDir: root, loader: "tsx" },
   outfile: output, bundle: true, platform: "node", format: "esm", jsx: "automatic",
-  alias: { "@pi-desktop/shared": join(root, "packages/shared/src/index.ts"), "@pi-desktop/i18n": join(root, "packages/i18n/src/index.ts"), react: join(root, "apps/desktop/node_modules/react"), "react-dom": join(root, "apps/desktop/node_modules/react-dom"), "react-i18next": join(root, "apps/desktop/node_modules/react-i18next"), i18next: join(root, "apps/desktop/node_modules/i18next") },
+  alias: { "@pi-desktop/shared": join(root, "packages/shared/src/index.ts"), "@pi-desktop/i18n": join(root, "packages/i18n/src"), react: join(root, "apps/desktop/node_modules/react"), "react-dom": join(root, "apps/desktop/node_modules/react-dom"), "react-i18next": join(root, "apps/desktop/node_modules/react-i18next"), i18next: join(root, "apps/desktop/node_modules/i18next") },
   loader: { ".css": "empty", ".gif": "dataurl", ".png": "dataurl" },
     plugins: [{ name: "fixture-vite-url", setup(builder) {
       builder.onResolve({ filter: /\?url$/ }, ({ path }) => ({ path, namespace: "fixture-url" }));
@@ -71,9 +70,9 @@ function defaultRead(channel) {
   return {};
 }
 
-test("packaged non-developer Settings exposes experimental Remote Hosts", () => {
+test("packaged non-developer Settings exposes Remote Hosts without an experimental badge", () => {
   const nav = visibleSettingsNav(false, false).find((item) => item.id === "remoteHosts");
-  assert.ok(nav); assert.equal(nav.experimentalBadgeKey, "settings.remoteHosts.experimental");
+  assert.ok(nav); assert.equal(nav.experimentalBadgeKey, undefined);
 });
 
 test("legacy history opens through the regular store without project or model transfer", async () => {
@@ -86,7 +85,7 @@ test("legacy history opens through the regular store without project or model tr
   assert.equal(useAppStore.getState().page, "chat");
   assert.equal(useAppStore.getState().workspace.path, "/local/private");
   assert.ok(!calls.some((call) => [IPC.invoke.remoteHostProjects, IPC.invoke.remoteHostCreateSession,
-    IPC.invoke.remoteHostRegisterProject, IPC.invoke.remoteHostSyncProviders].includes(call.channel)));
+    IPC.invoke.remoteHostRegisterProject].includes(call.channel)));
   workflow.dispose();
 });
 
@@ -121,7 +120,7 @@ test("reconnect failure remains visible; retry reloads inventory without resendi
   await workflow.reconnect(); assert.equal(workflow.getSnapshot().error, "SSH unavailable"); assert.equal(workflow.getSnapshot().busy, false);
   fail = false; await workflow.reconnect();
   assert.equal(workflow.getSnapshot().error, null); assert.equal(workflow.getSnapshot().sessions.length, 1);
-  assert.ok(!calls.some((call) => [IPC.invoke.agentPrompt, IPC.invoke.remoteHostCreateSession, IPC.invoke.remoteHostSyncProviders].includes(call.channel)));
+  assert.ok(!calls.some((call) => [IPC.invoke.agentPrompt, IPC.invoke.remoteHostCreateSession].includes(call.channel)));
   workflow.dispose();
 });
 
@@ -152,7 +151,7 @@ test("remote capabilities and workspace identity fail closed, local defaults sta
   const html = await fixture.render("chat", { session });
   assert.match(html, /Remote project/);
   assert.match(html, /data-composer-dock="home"/);
-  assert.doesNotMatch(html, /Local only|local\/private|attachment-picker|plugin-slot|message-revision/);
+  assert.doesNotMatch(html, /Local only|local\/private|attachment-picker|plugin-slot/);
 });
 
 test("session refresh retains the active remote identity when offline, and replaces it on recovery", async () => {
@@ -195,6 +194,27 @@ test("remote Files and Review always send session identity and relative paths to
   assert.equal((await api.remoteWorkspaceRead(session.id, "readme.md")).content, "remote");
   assert.equal((await api.remoteWorkspaceDiff(session.id)).clean, true);
   assert.deepEqual(calls.map((call) => call.input), [{ sessionId: session.id, path: "" }, { sessionId: session.id, path: "readme.md" }, { sessionId: session.id }]);
+});
+
+test("remote queue refresh attaches through the renderer and shows read-only rows", async () => {
+  initialize();
+  useAppStore.setState({ activeSessionId: session.id, sessions: [session], page: "chat" });
+  const calls = bridge((channel) => {
+    if (channel === IPC.invoke.agentQueueList) {
+      return { entries: [{ id: "remote-queued-turn", sessionId: session.id, content: "", position: 1, createdAt: "2026-12-20T00:00:00Z" }] };
+    }
+    return defaultRead(channel);
+  });
+
+  await useAppStore.getState().refreshQueuedPrompts(session.id);
+
+  assert.deepEqual(
+    calls.filter((call) => call.channel === IPC.invoke.agentQueueList),
+    [{ channel: IPC.invoke.agentQueueList, input: { sessionId: session.id, attach: true } }],
+  );
+  const html = await fixture.render("chat", { session });
+  assert.match(html, /class="composer-queued-prompt-text"[^>]*>Queued message/);
+  assert.doesNotMatch(html, /composer-queued-prompt-(?:move-up|move-down|send-now|edit|remove)/);
 });
 
 test("a slow remote detail cannot replace a later selected conversation", async () => {

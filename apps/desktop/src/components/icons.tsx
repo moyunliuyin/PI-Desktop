@@ -15,7 +15,6 @@ import {
   Bot,
   Camera,
   Check,
-  CheckCheck,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -40,6 +39,7 @@ import {
   Folder,
   FolderOpen,
   FolderPlus,
+  Gauge,
   GripVertical,
   Globe2,
   GitFork,
@@ -167,6 +167,8 @@ export const IconNewSession = icon(MessageSquarePlus);
 export const IconFolder = icon(Folder);
 export const IconFolderOpen = icon(FolderOpen);
 export const IconNewProject = icon(FolderPlus);
+/** Context-budget meter in the composer model picker. */
+export const IconGauge = icon(Gauge);
 export const IconGripVertical = icon(GripVertical);
 export const IconFileText = icon(FileText);
 export const IconGlobe = icon(Globe2);
@@ -196,7 +198,6 @@ export const IconCheck = icon(Check);
 export const IconBell = icon(Bell);
 export const IconBot = icon(Bot);
 export const IconZap = icon(Zap);
-export const IconCheckCheck = icon(CheckCheck);
 export const IconShield = icon(Shield);
 export const IconChevronDown = icon(ChevronDown);
 export const IconClose = icon(X);

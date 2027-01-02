@@ -318,6 +318,7 @@ Metadata reads need no permission; file operations require their declared grants
 - `pi.session.delete()` // `session.delete.own`
 - `pi.usage.listTurns()` // `usage.read`; read-only completed-turn facts, no message bodies
 - `pi.agent.complete(input)` // `agent.complete`; host-owned one-shot
+- `pi.agent.run(input)` // `agent.run`; bounded background run with explicit context and opt-in tools
 
 Skills are contributed declaratively (`contributes.skills` + `agent.prompt.inject`),
 not invoked by the plugin: the host puts the catalog in the system prompt and the
@@ -538,14 +539,48 @@ Rules the control encodes:
   dial the failed server, but a later explicit tool call retries the handshake
   and can recover without an edit or Test connection. Removed tools return
   `TOOL_NOT_FOUND`. Recovery never replays a failed `tools/call`, which may
-  already have performed a mutation.
+  already have performed a mutation, including when HTTP returns `404`.
 - Test connection uses the requested settings project, or the currently open
   project when no project is supplied. It retries that workspace and clears the
   same server's other idle failed workspace connections, so a successful test
   cannot leave later project sessions stuck on an earlier failure. Healthy
   connections in other projects, active tool calls, and ongoing handshakes are
   preserved. The returned test status describes the tested workspace.
+- Remote sessions keep their project identity for user MCP scope: an opaque
+  `remote-project:<id>` for a remote project, or the remote directory of a
+  legacy remote session. Activation, project enablement overrides, connection
+  caches and tool bindings key on that identity, so a server scoped to the
+  remote project stays active there and two remote projects never share
+  connections or bindings. A stdio server still executes on the desktop from
+  the user's home directory, never from the remote identity or path, and a
+  remote identity is isolated from the projectless home workspace. A legacy
+  remote session lists only enabled global servers for its identity; host-core
+  never scans a local directory that happens to carry the remote path. That
+  legacy identity is the remote directory itself, so a local project with the
+  identical path shares it; new remote projects use opaque ids and never collide.
+- A stdio spawn failure reports a missing working directory separately from a
+  missing command. Only `ENOENT` or `ENOTDIR` while reading the working
+  directory counts as missing; other `stat` failures keep the original error
+  message instead of being reported as a missing command.
 
+- A Streamable HTTP request that actually carried the session id obtained by
+  `initialize` and receives HTTP `404` invalidates that cached session. The
+  client shares one fresh handshake and full catalog discovery across concurrent
+  callers, within the original call deadline. A tool call still returns its
+  failure: HTTP status alone cannot establish whether a proxy or handler failed
+  after execution, so the client never resends it automatically. Later explicit
+  calls reuse the repaired connection and validate against the fresh catalog.
+  Cancellation, close, configuration changes, and narrowed scope stop recovery
+  or prevent later dispatch. Already accepted calls on the retiring transport may
+  finish without being replayed. Old replies, close callbacks, and settings
+  probes cannot overwrite the replacement session. An expiry probe without a
+  replacement reports `idle` and permits rediscovery. Catalog assembly adopts
+  background recovery completed after caller cancellation or timeout. Repeated
+  failures do not recurse; a later explicit call can recover. Initial or
+  stateless `404`, cross-origin requests without a forwarded session, other HTTP
+  errors, network failures, timeouts, JSON-RPC errors, and tool errors do not
+  trigger this session repair. A generic HTTP `404` after actual execution
+  receives the same no-replay guarantee as a genuine session-expiry response.
 - Streamable HTTP `202 Accepted` acknowledgements for notifications and client
   responses are not JSON-RPC replies. Any acknowledgement body is discarded,
   including plain-text `Accepted`; ordinary request replies still follow the

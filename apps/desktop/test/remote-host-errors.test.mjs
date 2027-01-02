@@ -2,7 +2,16 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { remoteHostErrorKey } from "../src/lib/remote-host-errors.ts";
-import { remoteEn, remoteZh } from "../src/locales/remote.ts";
+import { catalogs } from "@pi-desktop/i18n";
+
+test("live pairing and database failures have localized remedies", () => {
+  for (const [step, key] of [["host-in-use", "hostInUse"], ["database-too-new", "databaseTooNew"], ["database-check-failed", "databaseCheckFailed"]]) {
+    assert.equal(remoteHostErrorKey({ code: "HOST_BOOTSTRAP_FAILED", details: { step } }), `remote:${key}`);
+    for (const [locale, { remote }] of Object.entries(catalogs)) {
+      assert.ok(remote[key]?.trim(), `${locale}: ${key}`);
+    }
+  }
+});
 
 test("remoteHostErrorKey maps a failed SSH bootstrap to a dedicated message", () => {
   const error = Object.assign(new Error("ssh command failed with exit code 255: Permission denied, please try again."), {
@@ -28,13 +37,15 @@ test("only an explicit unpublished macOS target gets the platform explanation", 
   for (const target of ["linux-x64", "unknown", null]) {
     assert.equal(remoteHostErrorKey({ code: "HOST_BOOTSTRAP_FAILED", details: { target } }), "remote:hostBootstrapFailed");
   }
-  assert.match(remoteEn.hostPlatformUnsupported, /Linux/);
-  assert.match(remoteZh.hostPlatformUnsupported, /macOS/);
+  for (const [locale, { remote }] of Object.entries(catalogs)) {
+    assert.match(remote.hostPlatformUnsupported, /Linux/, locale);
+    assert.match(remote.hostPlatformUnsupported, /macOS/, locale);
+  }
 });
 
-test("hostBootstrapFailed has an English and Chinese translation distinct from the generic fallback", () => {
-  assert.equal(typeof remoteEn.hostBootstrapFailed, "string");
-  assert.equal(typeof remoteZh.hostBootstrapFailed, "string");
-  assert.notEqual(remoteEn.hostBootstrapFailed, remoteEn.operationFailed);
-  assert.notEqual(remoteZh.hostBootstrapFailed, remoteZh.operationFailed);
+test("hostBootstrapFailed is distinct from the generic fallback in every locale", () => {
+  for (const [locale, { remote }] of Object.entries(catalogs)) {
+    assert.match(remote.hostBootstrapFailed, /SSH/, locale);
+    assert.notEqual(remote.hostBootstrapFailed, remote.operationFailed, locale);
+  }
 });

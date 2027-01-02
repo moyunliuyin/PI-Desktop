@@ -3,6 +3,7 @@ import test from "node:test";
 import { register } from "node:module";
 register(new URL("./helpers/ts-import-hooks.mjs", import.meta.url));
 const { IPC } = await import("@pi-desktop/shared");
+const { RacpError } = await import("@pi-desktop/agent-host");
 const { createBackendRouter, makeRemoteApprovalRequestId } = await import("../electron/main/remote/backend-router.ts");
 const { createRemoteBackend } = await import("../electron/main/remote/remote-backend.ts");
 const { createRemoteSessionCatalog } = await import("../electron/main/remote/remote-session-catalog.ts");
@@ -117,23 +118,42 @@ test("late session list after host removal cannot resurrect cached rows", async 
 test("remote entry IPC validates fields and strips unrelated model settings", async () => {
   const handlers = new Map();
   const calls = [];
+  const registered = [];
   const boot = {
     createSession: async (input) => { calls.push(input); return session(); },
-    registerProject: async () => { throw new Error("must not dispatch"); },
-    syncProviders: async () => { throw new Error("must not dispatch"); },
+    registerProject: async (hostKey, path) => { registered.push({ hostKey, path }); return { id: "p", label: "repo", archived: false, path }; },
   };
   registerRemoteSessionIpc({ handle: (channel, fn) => handlers.set(channel, fn) }, () => boot);
   await handlers.get(IPC.invoke.remoteHostCreateSession)({ hostKey: "h", projectId: "p", providerId: "local", modelId: "local" });
   assert.deepEqual(calls[0], { hostKey: "h", projectId: "p" });
-  for (const request of [{ hostKey: "h" }, { hostKey: "bad:key", projectId: "p" }, { hostKey: "h", projectId: "p", mode: "unknown" }]) {
+  await handlers.get(IPC.invoke.remoteHostCreateSession)({ hostKey: "h" });
+  assert.deepEqual(calls[1], { hostKey: "h" });
+  for (const request of [{ hostKey: "bad:key", projectId: "p" }, { hostKey: "h", projectId: "p", mode: "unknown" }]) {
     await assert.rejects(handlers.get(IPC.invoke.remoteHostCreateSession)(request), { errorCode: "INVALID_ARGUMENT" });
   }
   await assert.rejects(handlers.get(IPC.invoke.remoteHostRegisterProject)({ hostKey: "h", path: "relative" }), { errorCode: "INVALID_ARGUMENT" });
-  for (const providerIds of [[], ["x", "x"], [null]]) {
-    await assert.rejects(handlers.get(IPC.invoke.remoteHostSyncProviders)({ hostKey: "h", providerIds, setDefault: true }), { errorCode: "INVALID_ARGUMENT" });
-  }
+  await handlers.get(IPC.invoke.remoteHostRegisterProject)({ hostKey: "h", path: "C:\\work\\repo" });
+  assert.deepEqual(registered[0], { hostKey: "h", path: "C:\\work\\repo" });
 });
 
+
+test("remote folder errors survive the IPC errorCode boundary without Host diagnostics", async () => {
+  const { client, catalog } = fixture();
+  const handlers = new Map();
+  registerRemoteSessionIpc({ handle: (channel, fn) => handlers.set(channel, fn) }, () => catalog);
+  const browse = handlers.get(IPC.invoke.remoteHostBrowseProjects);
+  const home = await browse({ hostKey: "h1" });
+  assert.equal(home.parent, undefined);
+  for (const code of ["REMOTE_PATH_FORBIDDEN", "REMOTE_PATH_NOT_FOUND"]) {
+    client.request = async () => { throw new RacpError(code, "private diagnostic", { details: "private" }); };
+    await assert.rejects(browse({ hostKey: "h1", path: "/home" }), (error) => {
+      assert.equal(error.errorCode, code);
+      assert.doesNotMatch(error.message, /private/);
+      assert.equal(error.data, undefined);
+      return true;
+    });
+  }
+});
 
 test("remote folder selection crosses IPC, registers on the Host, and creates a remote session", async () => {
   const f = fixture();

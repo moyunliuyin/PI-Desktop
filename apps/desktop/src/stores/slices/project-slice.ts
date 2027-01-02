@@ -1,30 +1,28 @@
-import { forgetTranscriptReadingState } from "../../lib/transcript-reading-position";
 import i18n from "i18next";
-import type { ProjectWorkspace } from "@pi-desktop/shared";
+import type { ProjectGroupRecord, ProjectWorkspace } from "@pi-desktop/shared";
 import { api } from "../../lib/api";
+import { useExpertsStore } from "../../features/experts/experts-store";
 import { isRemoteSession } from "../../lib/remote-session-safety";
 import {
   rememberProject,
-  removeRecentProject,
   renameRecentProject,
+  replaceRecentProjectPath,
   setProjectPinned,
 } from "../../lib/recent-projects";
+import { clearComposerFileIndexCache } from "../../lib/composer-file-index-cache";
+import { rebindEditedProjectState } from "../../lib/project-edit-rebind";
 import {
-  clearSessionPanes,
-  releaseSessionPane,
-} from "../../lib/session-panes";
-import {
-  clearSessionAsks,
-  dropSessionAskDrafts,
-} from "../../lib/pending-asks";
-import {
-  clearSessionPermissions,
-} from "../../lib/pending-permissions";
+  activateFallbackOrClear,
+  clearLocalSessionState,
+  clearRecentProjectPaths,
+  closeDeletedProjectPaths,
+  collectDeletedProjectKeys,
+} from "./project-delete";
+import { clearSessionPanes } from "../../lib/session-panes";
 import {
   projectIsArchived,
   projectIsCollapsed,
   projectIsPinned,
-  sessionIsArchived,
   sessionIsPinned,
   sortProjects,
   sortSessions,
@@ -37,7 +35,9 @@ import {
 } from "../../lib/sidebar-session-groups";
 import type { AppState } from "../app-state";
 import type { SessionRuntime } from "../runtime/session-runtime";
+import { carryUnsentDraftSession } from "../runtime/unsent-draft-carry";
 import type { StoreAccess } from "./types";
+import { createSessionArchiveActions } from "./session-archive";
 
 export type ProjectSliceDependencies = StoreAccess & {
   runtime: SessionRuntime;
@@ -106,7 +106,7 @@ async function createNamedProjectGroup(
     if (!runtime.navigationIntentIsCurrent(intent)) return;
     const selectedPath = normalizeProjectPath(orderedFolders[0]);
     const existing = groups.find((group) =>
-      group.roots.some((root) => normalizeProjectPath(root.path) === selectedPath),
+      normalizeProjectPath(group.primaryPath) === selectedPath,
     );
     if (existing) {
       const existingPrimary = existing.primaryPath || orderedFolders[0];
@@ -134,88 +134,6 @@ async function createNamedProjectGroup(
   const onboarding = await api.getOnboarding();
   if (!runtime.navigationIntentIsCurrent(intent)) return;
   set({ createProjectDialogOpen: false, createProjectDialogRemoteHostKey: undefined, onboarding, page: "chat", settingsOpen: false });
-}
-
-/**
- * Purge renderer-local state for one session whose durable row is already gone
- * (deleted directly, or removed together with its project). This never talks to
- * the host: records and transcripts are deleted before it runs.
- */
-function clearLocalSessionState(
-  {
-    get,
-    set,
-    runtime,
-    withoutRecordKey,
-  }: Pick<
-    ProjectSliceDependencies,
-    "get" | "set" | "runtime" | "withoutRecordKey"
-  >,
-  id: string,
-): void {
-  forgetTranscriptReadingState(id);
-  runtime.pendingSessionConfigurations.delete(id);
-  runtime.sessionTranscriptCache.delete(id);
-  runtime.sessionHistoryCache.delete(id);
-  runtime.liveSessionTranscripts.delete(id);
-  if (get().activeSessionId === id) get().resetWorkPanelContext();
-  set((state) => {
-    const sessionMeta = { ...state.sessionMeta };
-    delete sessionMeta[id];
-    const sessions = state.sessions.filter((session) => session.id !== id);
-    const runningSessions = { ...state.runningSessions };
-    delete runningSessions[id];
-    const agentStatuses = { ...state.agentStatuses };
-    delete agentStatuses[id];
-    const sessionOutcomes = { ...state.sessionOutcomes };
-    delete sessionOutcomes[id];
-    const queuedPrompts = withoutRecordKey(state.queuedPrompts, id);
-    const pendingPermissions = clearSessionPermissions(
-      state.pendingPermissions,
-      id,
-    );
-    const pendingAsks = clearSessionAsks(state.pendingAsks, id);
-    const askDrafts = dropSessionAskDrafts(state.askDrafts, state.pendingAsks, id);
-    const latestTurnResults = withoutRecordKey(state.latestTurnResults, id);
-    const planningStates = withoutRecordKey(state.planningStates, id);
-    const pendingPlans = withoutRecordKey(state.pendingPlans, id);
-    const planCheckpoints = withoutRecordKey(state.planCheckpoints, id);
-    const sessionCompactions = withoutRecordKey(state.sessionCompactions, id);
-    const sessionHistory = withoutRecordKey(state.sessionHistory, id);
-    const retainedNav = state.navStack.filter(
-      (entry) => entry.sessionId !== id,
-    );
-    const navStack =
-      retainedNav.length > 0 ? retainedNav : [{ page: "chat" as const }];
-    return {
-      ...releaseSessionPane(state, id),
-      sessionMeta,
-      sessions,
-      runningSessions,
-      agentStatuses,
-      sessionOutcomes,
-      queuedPrompts,
-      workPanelContexts: withoutRecordKey(state.workPanelContexts, id),
-      fileManagerTabReceipts: withoutRecordKey(state.fileManagerTabReceipts, id),
-      activeSessionId:
-        state.activeSessionId === id ? undefined : state.activeSessionId,
-      selectingSessionId:
-        state.selectingSessionId === id ? undefined : state.selectingSessionId,
-      messages: state.activeSessionId === id ? [] : state.messages,
-      isRunning: state.activeSessionId === id ? false : state.isRunning,
-      pendingPermissions,
-      pendingAsks,
-      askDrafts,
-      latestTurnResults,
-      planningStates,
-      pendingPlans,
-      planCheckpoints,
-      sessionCompactions,
-      sessionHistory,
-      navStack,
-      navIndex: Math.min(state.navIndex, navStack.length - 1),
-    };
-  });
 }
 
 export function createProjectSlice({
@@ -248,6 +166,7 @@ export function createProjectSlice({
   | "toggleSessionArchived"
   | "archiveSession"
   | "restoreSession"
+  | "scanSessionAutoArchive"
   | "renameSession"
   | "moveSessionProject"
   | "deleteSession"
@@ -258,6 +177,7 @@ export function createProjectSlice({
   | "archiveProject"
   | "toggleProjectPinned"
   | "renameProject"
+  | "applyEditedProjectGroup"
   | "toggleProjectArchived"
   | "restoreProject"
   | "restoreProjects"
@@ -280,18 +200,34 @@ export function createProjectSlice({
         ? withProjectDisplayName(result.workspace, get().projectMeta)
         : null;
       if (!workspace?.path) return null;
-      if (
+      const switchesVisibleProject =
         normalizeProjectPath(get().activeProjectPath) !==
-          normalizeProjectPath(workspace.path) &&
-        !preserveConversation
-      ) {
+        normalizeProjectPath(workspace.path);
+      // An unsent New Task is the same conversation in any project: carry that
+      // slot, and with it the composer draft, into the project being opened
+      // instead of dropping the active session for a different one.
+      const carried =
+        switchesVisibleProject &&
+        !preserveConversation &&
+        !workspace.remote &&
+        opts?.carryUnsentDraft !== false &&
+        (await carryUnsentDraftSession({ get, set, runtime }, workspace.path));
+      if (!runtime.navigationIntentIsCurrent(intent)) return null;
+      const isRemoteWorkspace = Boolean(
+        workspace.remote || workspace.path.startsWith("remote-project:"),
+      );
+      if (isRemoteWorkspace && useExpertsStore.getState().draft.selectedExpert) {
+        useExpertsStore.getState().setDraftExpert(null);
+        get().showToast(i18n.t("experts.remoteDraftCleared"), { variant: "info" });
+      }
+      if (switchesVisibleProject && !preserveConversation) {
         get().resetWorkPanelContext();
+        if (useExpertsStore.getState().draft.active) {
+          useExpertsStore.getState().setDraftScope({ kind: "project", projectPath: workspace.path });
+        }
       }
 
       set((state) => {
-        const switchesVisibleProject =
-          normalizeProjectPath(state.activeProjectPath) !==
-          normalizeProjectPath(workspace.path);
         const openProjectPaths = promoteProjectPath(
           state.openProjectPaths,
           workspace.path,
@@ -303,7 +239,7 @@ export function createProjectSlice({
           openProjectPaths,
           openProjects,
           page: "chat" as const,
-          ...(switchesVisibleProject && !preserveConversation
+          ...(switchesVisibleProject && !preserveConversation && !carried
             ? {
                 ...clearSessionPanes(),
                 activeSessionId: undefined,
@@ -367,12 +303,7 @@ export function createProjectSlice({
       const isActive = normalizeProjectPath(state.activeProjectPath) === key;
       const nextPaths = removeProjectPath(state.openProjectPaths, path);
       if (isActive) {
-        const fallbackPath = nextPaths[nextPaths.length - 1];
-        if (fallbackPath) {
-          await get().activateProject(fallbackPath, { navigationIntent: intent });
-        } else {
-          await get().clearProject({ navigationIntent: intent });
-        }
+        await activateFallbackOrClear({ get, runtime }, nextPaths, intent);
         if (!runtime.navigationIntentIsCurrent(intent)) return;
       }
       set((current) => ({
@@ -410,14 +341,12 @@ export function createProjectSlice({
       const normalizedName = normalizeProjectName(name);
       if (!normalizedName) throw new Error(i18n.t("errors.projectNameLength"));
       const intent = runtime.beginNavigationIntent();
-      const { group } = await api.createRemoteProjectGroup(normalizedName, hostKey, path);
+      const { project } = await api.registerRemoteProject(hostKey, path);
       if (!runtime.navigationIntentIsCurrent(intent)) return;
-      const workspace = await get().activateProject(group.primaryPath, { navigationIntent: intent });
-      if (!workspace || !runtime.navigationIntentIsCurrent(intent)) return;
-      get().renameProject(group.primaryPath, normalizedName);
-      const onboarding = await api.getOnboarding();
-      if (!runtime.navigationIntentIsCurrent(intent)) return;
-      set({ createProjectDialogOpen: false, createProjectDialogRemoteHostKey: undefined, onboarding, page: "chat", settingsOpen: false });
+      await get().newSession({
+        remoteProject: { hostKey, projectId: project.id, label: project.label || normalizedName },
+      });
+      set({ createProjectDialogOpen: false, createProjectDialogRemoteHostKey: undefined, page: "chat", settingsOpen: false });
     },
     createProjectFromGit: async ({ name, url, parentPath }) => {
       // Clone first, then create the project through the same group path, so a
@@ -434,11 +363,23 @@ export function createProjectSlice({
       const preserveConversation = runtime.isSessionSelectionForIntent(intent);
       await api.clearProject();
       if (!runtime.navigationIntentIsCurrent(intent)) return;
-      if (!preserveConversation) get().resetWorkPanelContext();
+      // Leaving a project for Temporary keeps an unsent New Task the same
+      // conversation: the slot moves out of the project with its draft.
+      const carried =
+        !preserveConversation &&
+        opts?.carryUnsentDraft !== false &&
+        (await carryUnsentDraftSession({ get, set, runtime }, null));
+      if (!runtime.navigationIntentIsCurrent(intent)) return;
+      if (!preserveConversation) {
+        get().resetWorkPanelContext();
+        if (useExpertsStore.getState().draft.active) {
+          useExpertsStore.getState().setDraftScope({ kind: "temporary" });
+        }
+      }
       set({
         workspace: null,
         activeProjectPath: undefined,
-        ...(preserveConversation
+        ...(preserveConversation || carried
           ? {}
           : {
               ...clearSessionPanes(),
@@ -453,40 +394,28 @@ export function createProjectSlice({
       set({ onboarding });
     },
 
-    deleteProject: async (path) => {
+    deleteProject: async (path, options) => {
       const key = normalizeProjectPath(path);
       if (!key) return;
-      const removedSessionIds = get()
-        .sessions.filter(
-          (session) => normalizeProjectPath(session.projectPath) === key,
-        )
-        .map((session) => session.id);
       // A path the host has no durable row for is not a failure: the local
       // records cleared below are the only thing that can keep such a row
       // visible, so an already-removed project still leaves the desktop.
-      await api.removeProject(path);
+      const result = await api.removeProject(path, options?.deleteGroup ? { deleteGroup: true } : undefined);
+      const deletedKeys = collectDeletedProjectKeys(path, result?.removedPaths);
+      const deletedSet = new Set(deletedKeys);
+      const removedSessionIds = get()
+        .sessions.filter((session) => deletedSet.has(normalizeProjectPath(session.projectPath) ?? ""))
+        .map((session) => session.id);
       for (const id of removedSessionIds) {
-        clearLocalSessionState(
-          { get, set, runtime, withoutRecordKey },
-          id,
-        );
+        clearLocalSessionState({ get, set, runtime, withoutRecordKey }, id);
       }
       set((state) => {
         const projectMeta = { ...state.projectMeta };
-        delete projectMeta[key];
+        for (const deletedKey of deletedKeys) delete projectMeta[deletedKey];
         return { projectMeta };
       });
-      try {
-        removeRecentProject(path);
-      } catch {
-        // Recent projects are a best-effort renderer cache.
-      }
-      const isOpen =
-        normalizeProjectPath(get().activeProjectPath) === key ||
-        get().openProjectPaths.some(
-          (openPath) => normalizeProjectPath(openPath) === key,
-        );
-      if (isOpen) await get().closeProjectPath(path);
+      clearRecentProjectPaths([path, ...deletedKeys]);
+      await closeDeletedProjectPaths({ get, set, runtime, removeProjectPath, persistCurrentSidebar }, deletedKeys);
       persistCurrentSidebar(get);
       await get().refreshSessions();
     },
@@ -507,49 +436,7 @@ export function createProjectSlice({
       persistCurrentSidebar(get);
     },
 
-    toggleSessionArchived: (id) => {
-      if (!id) return;
-      set((state) => {
-        const archived = !sessionIsArchived(id, state.sessionMeta);
-        const sessionMeta = {
-          ...state.sessionMeta,
-          [id]: { ...(state.sessionMeta[id] || {}), archived },
-        };
-        const sessions = state.sessions.map((session) =>
-          session.id === id ? { ...session, archived } : session,
-        );
-        return { sessionMeta, sessions };
-      });
-      persistCurrentSidebar(get);
-    },
-
-    archiveSession: (id) => {
-      if (!id) return;
-      set((state) => ({
-        sessionMeta: {
-          ...state.sessionMeta,
-          [id]: { ...(state.sessionMeta[id] || {}), archived: true },
-        },
-        sessions: state.sessions.map((session) =>
-          session.id === id ? { ...session, archived: true } : session,
-        ),
-      }));
-      persistCurrentSidebar(get);
-    },
-
-    restoreSession: (id) => {
-      if (!id) return;
-      set((state) => ({
-        sessionMeta: {
-          ...state.sessionMeta,
-          [id]: { ...(state.sessionMeta[id] || {}), archived: false },
-        },
-        sessions: state.sessions.map((session) =>
-          session.id === id ? { ...session, archived: false } : session,
-        ),
-      }));
-      persistCurrentSidebar(get);
-    },
+    ...createSessionArchiveActions({ get, set }, persistCurrentSidebar),
 
     renameSession: async (id, title) => {
       if (!id) return;
@@ -708,6 +595,71 @@ export function createProjectSlice({
         // Recent projects are a best-effort renderer cache.
       }
       persistCurrentSidebar(get);
+    },
+
+    applyEditedProjectGroup: async (previousPath, group) => {
+      const state = get();
+      const rebound = rebindEditedProjectState({
+        previousPath,
+        group,
+        sessions: state.sessions,
+        openProjectPaths: state.openProjectPaths,
+        openProjects: state.openProjects,
+        projectMeta: state.projectMeta,
+        activeProjectPath: state.activeProjectPath ?? null,
+        workspace: state.workspace ?? null,
+      });
+      set({
+        openProjectPaths: rebound.openProjectPaths,
+        openProjects: rebound.openProjects,
+        projectMeta: rebound.projectMeta,
+        activeProjectPath: rebound.activeProjectPath ?? undefined,
+        workspace: rebound.workspace,
+      });
+      try {
+        if (rebound.replacedPrevious) {
+          replaceRecentProjectPath(previousPath, group.primaryPath, rebound.normalizedName);
+        } else if (
+          normalizeProjectPath(previousPath) !== normalizeProjectPath(group.primaryPath)
+        ) {
+          rememberProject({
+            ...(group.remote ? { remote: group.remote } : {}),
+            path: group.primaryPath,
+            name: rebound.normalizedName,
+          });
+        } else {
+          renameRecentProject(group.primaryPath, rebound.normalizedName);
+        }
+      } catch {
+        // Recent projects are a best-effort renderer cache.
+      }
+      clearComposerFileIndexCache();
+      persistCurrentSidebar(get);
+      if (rebound.reboundActiveWorkspace && !group.remote) {
+        const intent = runtime.beginNavigationIntent();
+        try {
+          const opened = await api.setProject(group.primaryPath);
+          if (!runtime.navigationIntentIsCurrent(intent) || !opened.workspace?.path) return;
+          const nextWs: ProjectWorkspace = {
+            ...opened.workspace,
+            name: rebound.normalizedName || opened.workspace.name,
+          };
+          const targetKey = normalizeProjectPath(nextWs.path);
+          set((current) => ({
+            workspace:
+              current.workspace &&
+              normalizeProjectPath(current.workspace.path) === targetKey
+                ? nextWs
+                : current.workspace,
+            openProjects: current.openProjects.map((project) =>
+              normalizeProjectPath(project.path) === targetKey ? nextWs : project,
+            ),
+          }));
+        } catch {
+          // The host already saved the group; a transient workspace probe error
+          // must not undo the sidebar rebind.
+        }
+      }
     },
 
     toggleProjectArchived: (path) => {

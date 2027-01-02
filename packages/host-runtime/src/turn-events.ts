@@ -48,6 +48,7 @@ export type TurnEventPipelineOptions = {
   ownership: TurnOwnership;
   /** Fan-out of every live event, after the stale-terminal guard. */
   emit: (envelope: AgentEventEnvelope) => void;
+  steeringPersistence?: (sessionId: string, messageId: string, persisted: boolean) => void;
   log: TurnEventLogger;
   now?: () => number;
   checkpointIntervalMs?: number;
@@ -58,7 +59,7 @@ export type TurnEventPipelineOptions = {
  * streaming reply (D299), close the turn on its terminal event, and persist
  * every completed row through host-core. The desktop runs the same pass in
  * Electron Main against its file-backed outbox; here the outbox is process
- * memory with a bounded retry, because a `pi-host` ends only with its
+ * memory with a bounded retry, because an `aiuo-host` ends only with its
  * supervisor.
  */
 export class TurnEventPipeline {
@@ -94,6 +95,10 @@ export class TurnEventPipeline {
   /** The tool call a permission request refers to, if the sidecar announced it. */
   toolCall(sessionId: string, toolCallId: string): ActiveToolCall | undefined {
     return this.activeToolCalls.get(toolKey(sessionId, toolCallId));
+  }
+
+  hasPendingMessage(sessionId: string, messageId: string): boolean {
+    return this.persistence.hasPendingMessage(sessionId, messageId);
   }
 
   /** Usage accumulated by the session's current turn, then forget it. */
@@ -211,16 +216,26 @@ export class TurnEventPipeline {
           this.checkpointer.observe({ sessionId, turnId: envelope.turnId ?? turnId, message });
         }
         return;
-      case "error":
+      case "error": {
+        // Only the fixed preparation provenance may be added to the Host log;
+        // arbitrary sidecar error details can carry private request content.
+        const details = event.error.details as { origin?: unknown; phase?: unknown; source?: unknown } | undefined;
+        const source = event.error.code === "INTERNAL" &&
+          details?.origin === "local" && details.phase === "request-preparation" &&
+          (details.source === "system-transcript-write" || details.source === "plugin-authorization" || details.source === "adapter-request-preparation")
+          ? details.source : undefined;
         this.options.log("error", "agent turn failed", {
           sessionId,
+          turnId: envelope.turnId,
           code: event.error.code,
           message: event.error.message,
           retriable: event.error.retriable,
+          ...(source ? { details: { origin: "local", phase: "request-preparation", source } } : {}),
         });
         if (this.options.ownership.isStaleTerminalEvent(envelope)) return;
         void finish(event.error.code === "TURN_ABORTED" ? "aborted" : "error", event.error.code);
         return;
+      }
       case "agent_end":
         if (this.options.ownership.isStaleTerminalEvent(envelope)) return;
         void finish("completed", undefined);
@@ -291,7 +306,21 @@ export class TurnEventPipeline {
       if (preceding) this.steeringReplies.add(preceding.id);
       for (const row of [preceding, message]) {
         if (!row) continue;
-        void this.persistence.append({ sessionId, message: row, turnId: envelope.turnId ?? turnId });
+        const steering = row === message && message.steering === true;
+        const append = this.persistence.append(
+          { sessionId, message: row, turnId: envelope.turnId ?? turnId },
+          steering ? { duplicateIsSuccess: false } : undefined,
+        );
+        if (steering) {
+          void append.then((persisted) => {
+            this.options.steeringPersistence?.(sessionId, message.id, persisted);
+            if (!persisted) return;
+            this.options.emit({
+              ...envelope,
+              event: { type: "user_message_persisted", optimisticMessageId: message.id, message },
+            });
+          });
+        }
       }
       return;
     }

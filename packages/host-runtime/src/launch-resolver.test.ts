@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
-import { createHeadlessLaunchResolver, type HostProviderRecord } from "./launch-resolver.js";
+import { createHeadlessLaunchResolver, resolveProviderEndpoint, type HostProviderRecord } from "./launch-resolver.js";
 
 type Call = { method: string; params: Record<string, unknown> };
 
@@ -56,6 +56,16 @@ const provider: HostProviderRecord = {
 };
 
 describe("createHeadlessLaunchResolver", () => {
+  it("launches with the same saved context cap after a new session selects the model", async () => {
+    const row = { ...provider, models: [{ ...provider.models![0]!, contextWindow: 1_000_000, contextWindowPercent: 20 }] };
+    const { host } = hostWith([row], { p1: "fixture" });
+    const resolver = createHeadlessLaunchResolver({ getHost: () => host, dataDir: "/data", log: () => undefined });
+    for (const sessionId of ["existing", "new"]) {
+      const launch = await resolver.resolve(sessionId, { providerId: row.id, modelId: "gpt-a" }, {});
+      expect(launch.sidecarParams.provider.modelConfig).toMatchObject({ contextWindow: 200_000, ceilingContextWindow: 1_000_000 });
+    }
+    expect(row.models[0]!.contextWindow).toBe(1_000_000);
+  });
   it("resolves the session's provider, its secret, the shell, skills and project memory", async () => {
     const { host, calls } = hostWith([provider], { p1: "sk-test" });
     const resolver = createHeadlessLaunchResolver({ getHost: () => host, dataDir: "/data", log: () => undefined });
@@ -74,6 +84,7 @@ describe("createHeadlessLaunchResolver", () => {
     expect(launch.sidecarParams.pluginTools).toEqual([]);
     expect(launch.sidecarParams.projectMemory).toBe("remember me");
     expect(launch.sidecarParams.commandShell).toMatchObject({ id: "bash" });
+    expect(launch.sidecarParams.providerRetryRules).toEqual([]);
     expect(launch.sidecarParams.infiniteProviderRetry).toBe(false);
     expect(calls.some((call) => call.method === "providers.getSecret")).toBe(true);
   });
@@ -106,14 +117,15 @@ describe("createHeadlessLaunchResolver", () => {
     expect(unbound.sidecarParams.provider.modelId).toBe(routedId);
   });
 
-  it("forwards the opt-in infinite provider retry setting", async () => {
+  it("forwards normalized provider retry rules and the infinite retry setting", async () => {
     const { host } = hostWith([provider], { p1: "sk-test" });
     const resolver = createHeadlessLaunchResolver({ getHost: () => host, dataDir: "/data", log: () => undefined });
     const launch = await resolver.resolve(
       "s1",
       { providerId: "p1", modelId: "gpt-a" },
-      { defaultMode: "agent", infiniteProviderRetry: true },
+      { defaultMode: "agent", providerRetryRules: [{ providerId: " p1 ", keyword: " busy ", statusCode: 409 }], infiniteProviderRetry: true },
     );
+    expect(launch.sidecarParams.providerRetryRules).toEqual([{ providerId: "p1", keyword: "busy", statusCode: 409 }]);
     expect(launch.sidecarParams.infiniteProviderRetry).toBe(true);
   });
 
@@ -125,6 +137,20 @@ describe("createHeadlessLaunchResolver", () => {
     await expect(resolver.resolve("s1", { providerId: "p2", modelId: "gpt-a" }, {})).rejects.toMatchObject({
       errorCode: "PROVIDER_SECRET_MISSING",
     });
+  });
+
+  it("keeps native strategies but rejects a desktop-only strategy before resolving credentials", async () => {
+    const { host, calls } = hostWith([provider], { p1: "sk-test" });
+    const resolver = createHeadlessLaunchResolver({ getHost: () => host, dataDir: "/data", log: () => undefined });
+    const session = { providerId: "p1", modelId: "gpt-a" };
+    await expect(resolver.resolve("s1", session, { contextStrategy: "plugin:demo/notes" })).rejects.toMatchObject({
+      errorCode: "CONTEXT_COMPACTION_FAILED", message: expect.stringContaining("headless"),
+    });
+    expect(calls.some((call) => call.method === "providers.getSecret")).toBe(false);
+    for (const contextStrategy of [undefined, "pi-desktop", "codex"]) {
+      const launch = await resolver.resolve("s1", session, { contextStrategy });
+      expect(launch.sidecarParams.contextStrategy).toBe(contextStrategy);
+    }
   });
 
   it("refuses vendor accounts and plugin agents, which need the desktop", async () => {
@@ -142,5 +168,80 @@ describe("createHeadlessLaunchResolver", () => {
     await expect(resolver.resolve("s1", {}, {})).rejects.toMatchObject({ errorCode: "MODEL_NOT_CONFIGURED" });
     const offline = createHeadlessLaunchResolver({ getHost: () => null, dataDir: "/data", log: () => undefined });
     await expect(offline.resolve("s1", {}, {})).rejects.toMatchObject({ errorCode: "HOST_UNAVAILABLE" });
+  });
+
+  it("strips pasted operation suffixes and infers wire style from endpoint profiles and vendor presets", async () => {
+    expect(resolveProviderEndpoint({ vendorKey: "custom", baseUrl: "http://127.0.0.1:9000/v1/chat/completions" })).toEqual({
+      baseUrl: "http://127.0.0.1:9000/v1",
+      apiStyle: "chat_completions",
+    });
+    expect(resolveProviderEndpoint({ vendorKey: "custom", baseUrl: "http://127.0.0.1:9000/v1/responses" })).toEqual({
+      baseUrl: "http://127.0.0.1:9000/v1",
+      apiStyle: "responses",
+    });
+    expect(resolveProviderEndpoint({ vendorKey: "anthropic", baseUrl: "http://127.0.0.1:9000/v1/messages" })).toEqual({
+      baseUrl: "http://127.0.0.1:9000/v1",
+      apiStyle: "anthropic_messages",
+    });
+    expect(resolveProviderEndpoint({ vendorKey: "anthropic", baseUrl: "http://127.0.0.1:9000" })).toEqual({
+      baseUrl: "http://127.0.0.1:9000",
+      apiStyle: "anthropic_messages",
+    });
+    expect(resolveProviderEndpoint({ vendorKey: "anthropic" })).toEqual({
+      baseUrl: "https://api.anthropic.com",
+      apiStyle: "anthropic_messages",
+    });
+    expect(resolveProviderEndpoint({ vendorKey: "google" })).toEqual({
+      baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+      apiStyle: "google_generative_ai",
+    });
+    expect(resolveProviderEndpoint({ vendorKey: "custom", baseUrl: "http://127.0.0.1:9000/v1/models" })).toEqual({
+      baseUrl: "http://127.0.0.1:9000/v1",
+      apiStyle: "chat_completions",
+    });
+    expect(resolveProviderEndpoint({ vendorKey: "openai", baseUrl: "http://127.0.0.1:9000/v1", apiStyle: "chat_completions" })).toEqual({
+      baseUrl: "http://127.0.0.1:9000/v1",
+      apiStyle: "chat_completions",
+    });
+
+    const pasted: HostProviderRecord = {
+      id: "p-anthropic",
+      name: "Anthropic Proxy",
+      vendorKey: "anthropic",
+      baseUrl: "http://127.0.0.1:9000/v1/messages",
+      models: [{ id: "claude-test", contextWindow: 200_000, maxTokens: 8_192, thinkingLevels: ["off"], defaultThinkingLevel: null }],
+      authKind: "api_key",
+      hasSecret: true,
+      enabled: true,
+    };
+    const { host } = hostWith([pasted], { "p-anthropic": "sk-ant" });
+    const resolver = createHeadlessLaunchResolver({ getHost: () => host, dataDir: "/data", log: () => undefined });
+    const launch = await resolver.resolve("s1", {}, {});
+    expect(launch.sidecarParams.provider.baseUrl).toBe("http://127.0.0.1:9000/v1");
+    expect(launch.sidecarParams.provider.apiStyle).toBe("anthropic_messages");
+  });
+
+  it("skips unrunnable providers when falling back and recovers from a stale defaultModelId", async () => {
+    const oauthRow: HostProviderRecord = { ...provider, id: "p-oauth", name: "OAuth", authKind: "oauth", hasSecret: true };
+    const emptyRow: HostProviderRecord = { ...provider, id: "p-empty", name: "Empty", models: [], defaultModelId: undefined, hasSecret: true };
+    const missingKeyRow: HostProviderRecord = { ...provider, id: "p-nokey", name: "NoKey", hasSecret: false };
+    const readyRow: HostProviderRecord = {
+      ...provider,
+      id: "p-ready",
+      name: "Ready",
+      models: [{ id: "live-model", contextWindow: 128_000, maxTokens: 8_192, thinkingLevels: ["off"], defaultThinkingLevel: null }],
+      defaultModelId: "live-model",
+      hasSecret: true,
+    };
+    const { host } = hostWith([oauthRow, emptyRow, missingKeyRow, readyRow], { "p-ready": "sk-ready" });
+    const resolver = createHeadlessLaunchResolver({ getHost: () => host, dataDir: "/data", log: () => undefined });
+
+    const fallbackLaunch = await resolver.resolve("s1", {}, { defaultProviderId: "p-oauth", defaultModelId: "gpt-a" });
+    expect(fallbackLaunch.providerId).toBe("p-ready");
+    expect(fallbackLaunch.modelId).toBe("live-model");
+
+    const staleDefaultLaunch = await resolver.resolve("s1", {}, { defaultProviderId: "p-ready", defaultModelId: "removed-model" });
+    expect(staleDefaultLaunch.providerId).toBe("p-ready");
+    expect(staleDefaultLaunch.modelId).toBe("live-model");
   });
 });

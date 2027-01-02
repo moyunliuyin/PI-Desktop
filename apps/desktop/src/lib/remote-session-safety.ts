@@ -4,6 +4,15 @@ export function isRemoteSession(session?: Pick<SessionSummary, "id" | "source"> 
   return session?.source === "remote" || session?.id?.startsWith("remote:") === true;
 }
 
+/** Local summary changes do not affect the work panel's routing or content. */
+export function selectActiveRemoteSession(state: {
+  activeSessionId?: string;
+  sessions: readonly SessionSummary[];
+}) {
+  const session = state.sessions.find(item => item.id === state.activeSessionId);
+  return isRemoteSession(session) ? session : undefined;
+}
+
 /** Missing capabilities preserve local behavior, but never grant remote local access. */
 export function sessionAllows(
   session: Pick<SessionSummary, "id" | "source" | "capabilities"> | undefined,
@@ -14,6 +23,20 @@ export function sessionAllows(
       && session?.capabilities?.[capability] === true;
   }
   return session?.capabilities?.[capability] !== false;
+}
+
+/**
+ * A local agent bound to a remote workspace runs its file tools on the remote
+ * host, so files staged on this computer are unreadable to it. A draft with no
+ * session yet inherits the remote workspace it will materialize into.
+ */
+export function usesRemoteWorkspace(
+  session: Pick<SessionSummary, "remoteWorkspace"> | undefined,
+  activeSessionId: string | null | undefined,
+  workspaceRemote: boolean,
+): boolean {
+  if (session) return Boolean(session.remoteWorkspace);
+  return !activeSessionId && workspaceRemote;
 }
 
 /** A remote path is display data, not an Electron workspace activation target. */

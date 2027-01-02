@@ -32,6 +32,9 @@ test("renderer hook loads referenced image data URLs with a scoped bounded cache
   assert.match(hook, /dataUrlCache = new Map<string, string>\(\)/);
   assert.match(hook, /DATA_URL_CACHE_ENTRIES/);
   assert.match(hook, /DATA_URL_CACHE_MAX_BYTES/);
+  assert.match(hook, /const cacheScope = attachment \? "attachment" : scope/);
+  assert.match(hook, /cacheable \? dataUrlCache\.get\(requestedKey\) : undefined/);
+  assert.match(hook, /if \(next && cacheable\) rememberDataUrl/);
   assert.match(hook, /fsReadImageDataUrl\(normalizedRef, mimeType, sessionId\)/);
   assert.match(hook, /resolved\.key === requestedKey/);
   assert.match(hook, /result\.kind === "image" && result\.dataUrl/);
@@ -43,7 +46,8 @@ test("user message image attachments render as chips with a hover card", () => {
   assert.match(transcript, /useReferencedImageDataUrl\(attachment\.ref, attachment\.mimeType\)/);
   assert.match(transcript, /className="message-attachment-image-chip"/);
   assert.match(transcript, /role="listitem"/);
-  assert.match(transcript, /onOpen=\{onOpenFile\}/);
+  // A loaded attachment opens the message's image viewer; otherwise the file.
+  assert.match(transcript, /onOpen=\{openViewer \?\? onOpenFile\}/);
   // One shared preview card serves the draft and the transcript.
   assert.match(
     transcript,

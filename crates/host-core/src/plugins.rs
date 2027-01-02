@@ -1,7 +1,7 @@
 #![allow(unused_imports)]
 
+pub(crate) use crate::timestamps::utc_now;
 pub(crate) use anyhow::{anyhow, bail, Context, Result};
-pub(crate) use chrono::Utc;
 pub(crate) use serde::{Deserialize, Serialize};
 pub(crate) use serde_json::{json, Value};
 pub(crate) use sha2::{Digest, Sha256};
@@ -43,8 +43,8 @@ pub use model::{
     PluginUiMeta, PluginUpdateInfo, PluginYankNotice,
 };
 pub(crate) use progress::{
-    CancelToken, DownloadReport, InstallObserver, InstallPhase, InstallProgress, NoProgress,
-    TriedMirror,
+    CancelToken, DownloadReport, InstallObserver, InstallPhase, InstallProgress, InstallStop,
+    NoProgress, TriedMirror,
 };
 
 /// Locale resolution for plugin/catalog display strings, shared by the

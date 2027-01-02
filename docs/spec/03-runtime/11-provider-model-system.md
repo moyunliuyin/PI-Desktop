@@ -284,6 +284,11 @@ Catalog and custom model entry must support common capability classes:
   `name` or `arguments`. Existing replay records remain compatible: a stored
   record this app wrote without replay ids degrades to "no replay" for that
   message instead of failing the turn, so pre-upgrade history stays usable.
+- A paired search phase (`server_tool_use` / `web_search_tool_result`) is sent
+  only with its partner in the same assistant message. When a stream ended
+  before the result arrived, the provider request omits the unpaired half and
+  logs a warning; stored history is not rewritten. One interrupted search must
+  not make every later request in the session fail.
 - Replay and token estimation share the search-phase interpretation. Valid
   usage covers its prefix once; zero or invalidated usage triggers a complete
   estimate which includes search replay data. Display rounds and streaming
@@ -490,8 +495,8 @@ is the endpoint that vendor actually publishes:
   with the account id taken from the access token. The endpoint requires
   `client_version` and hides models whose minimum Codex client is newer, so
   the value is a pinned Codex CLI version (`CODEX_MODELS_CLIENT_VERSION`) that
-  is bumped when an account model goes missing (0.169.1 since `gpt-6.2-sol` and
-  `gpt-6.2-astra` require 0.166.0, #2411). A `{ data: [...] }` payload is
+  is bumped when an account model goes missing (0.177.1 since `gpt-6.3-astra`
+  requires 0.177.0). A `{ data: [...] }` payload is
   not accepted. A newly published id such as `gpt-6-luna` is selectable
   without a client update when that response includes it.
 - GitHub Copilot: `GET {base}/models` with the pinned IDE identity headers and
@@ -517,6 +522,13 @@ the selected pi-ai adapter still handles transport. Pi's OAuth account list
 cannot add an id the account endpoint did not return. A vendor
 may span wire APIs — Copilot serves Anthropic, Chat Completions and Responses
 models — so the row's `apiStyle` follows the selected model.
+
+GPT-6.3 Astra uses Responses on OpenAI API-key accounts and Codex Responses on
+ChatGPT accounts. Both expose `low`, `medium`, `high`, `xhigh`, and `max`.
+The OpenAI API uses the 1,050,000-token models.dev window. The official ChatGPT
+deployment defaults to 272,000 tokens, matching Codex and Pi's documented model
+record. Both routes have a published 128,000-token output limit.
+
 Deleting a row calls the normal host `providers.delete` path, which removes its
 OAuth secret and metadata; it never logs out or deletes another row with the
 same vendor key.
@@ -713,6 +725,20 @@ codes map to a canonical parent until emitted (§3.7 there).
 | `PROVIDER_TIMEOUT` | reserved → `TIMEOUT` | network or server timeout | retry / check network |
 | `PROVIDER_UNSUPPORTED_CAPABILITY` | reserved → `PROVIDER_ERROR` | tools/vision/reasoning unsupported | switch model or disable feature |
 | `PROVIDER_DISABLED` | reserved → `MODEL_NOT_CONFIGURED` | provider exists but disabled | enable provider |
+
+When the provider explicitly returns HTTP 403 with `client_attestation_denied`,
+the chat error summary directs the user to the official client or a key that
+permits third-party API access. The runtime extracts only the fixed attestation
+error code into existing bounded details from structured metadata or a complete
+JSON body in error text of at most 64 Ki characters before shortening the message. The
+transcript reads that code and falls back to recognizable complete JSON. This
+presentation-only guidance preserves
+`PROVIDER_UNAUTHORIZED`, terminal/non-retriable semantics, and raw details.
+Ordinary authorization errors retain their existing summary. It does not add
+support for an unsupported subscription, change model-list discovery, or
+alter request authentication. Runtime prompt errors surface in the transcript
+(error events clear the top-level notice); the separate text-only notice can
+recognize a complete 403 error body but does not claim metadata it did not receive.
 
 ## 16. OpenAI-compatible first-class path
 

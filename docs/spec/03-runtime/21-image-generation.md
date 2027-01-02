@@ -59,7 +59,25 @@ contains its selected chat model; otherwise the chat default is preserved.
 
 ## Agent contract
 
-`GenerateImages({items: [{prompt, count?, images?}]})` is an Agent-mode tool.
+`GenerateImages` is an Agent-mode tool accepting an `items` array. Each item
+requires `prompt` and may include `count`, `images` and output controls:
+
+- `size`: `auto` or `WIDTHxHEIGHT` pixels. GPT Image 2 family dimensions must
+  be divisible by 16, at most 3840 per edge, at most 3:1 in either direction
+  and 655360–8294400 total pixels. OpenRouter Chat does not take exact pixels.
+- OpenRouter `resolution` (1K/2K/4K) and `aspect_ratio` (e.g. 9:16) can be
+  combined instead of `size`. GPT Image 2 requires pixels rather than a tier.
+  Chat uses `image_config.image_size` and `image_config.aspect_ratio`.
+- `quality`: auto/low/medium/high/xhigh/max (Codex up to high); `background`:
+  auto/opaque/transparent except on OpenRouter Chat; `output_format`:
+  png/jpeg/webp on OpenAI Images and OpenRouter Images. Transparent JPEG is invalid.
+
+Controls apply independently to all variants and edits. Omission preserves
+provider defaults including Codex `size: auto`. Malformed arguments reject the
+batch. Known route incompatibilities fail only the affected item before sending;
+other model limits are enforced by the provider. Never retry with fewer controls.
+Successful results include actual `width` and `height` when readable from the
+image header, not the requested size. Preserve original bytes even on mismatch.
 `count` defaults to 1. Both distinct prompts and same-prompt variants are supported,
 with 1–10 output images total. An optional `images` array supplies 1–4 local source
 files per item for editing; a previous generated path supports iterative edits.
@@ -104,11 +122,13 @@ upstream provider stopped processing or billing. Completed output files survive.
 
 Responses accept exactly one Base64 image or HTTPS image URL per request. JSON and
 download bodies are bounded; image files are capped at 16 MiB and restricted to
-PNG, JPEG and WebP signatures. Downloads use checked, pinned public DNS addresses,
-reject redirects and private destinations, and never receive provider headers. When
-Settings > General > Network explicitly enables proxy fake-IP support, a
-benchmark-range fake-IP answer uses the app's proxy-aware transport; real private,
-loopback, link-local and metadata addresses remain blocked.
+PNG, JPEG and WebP signatures. Direct downloads use checked, pinned DNS addresses,
+reject redirects and metadata destinations, and never receive provider headers.
+When the app's session resolves a proxy route for the image URL (system proxy,
+custom proxy, or PAC) — or when Settings > General > Network explicitly enables
+proxy fake-IP support for a benchmark-range answer — the download uses the app's
+proxy-aware transport instead of bypassing the proxy with a direct pinned dial;
+cloud metadata, redirects, and provider headers remain blocked.
 Input edits accept the session project, that session's scratch directory and the
 attachment store after realpath containment. Each edit input set is capped at
 32 MiB, with a 64 MiB input cache budget for the batch. Credentials remain outside the renderer and tool results.
@@ -119,9 +139,11 @@ Successful results appear in one rounded image card. A batch with multiple
 successful images has a thumbnail strip beside the selected image; selecting a
 thumbnail updates the card and its download target without hiding failed-result
 messages. The strip remains reachable in narrow windows. Opening the card shows a
-full-window viewer with batch thumbnails, keyboard previous/next navigation,
-zoom and fit controls, and a way back to the existing file panel. Switching
-images never displays the previous image under the newly selected thumbnail.
+lightbox over the dimmed conversation. A thumbnail strip allows direct batch
+selection alongside previous/next and keyboard navigation. The viewer offers
+zoom, fit, and a way to open the existing file panel. A click outside the image
+and controls closes it. Selecting another thumbnail commits the selection with
+the new image.
 Switching between loaded images keeps the card and viewer image visible without a
 blank placeholder frame. The viewer keeps fitted dimensions stable while the
 next image decodes, and the latest navigation wins during rapid input. The selected
@@ -139,13 +161,31 @@ path. A missing or unreadable preview has no download or copy action; revealing 
 missing file reports an error. These actions do not move or overwrite the
 original scratch file.
 
+The same viewer implementation also serves transcript images (local and
+remote Markdown images and user image attachments, see
+`docs/spec/04-ux/08-component-spec.md`); this gallery keeps its own labels
+("Generated image N"), download names, and behavior.
+
 The renderer owns successful-result previews in the conversation. The bundled
 imagegen skill confirms generation in text and reports failures, but does not
 embed those same result paths as Markdown images; doing so duplicates the
 renderer preview.
 
 Each result records index, status (`succeeded`, `failed`, `cancelled`), successful
-path/MIME type or a safe error code. New files get unique names in session scratch;
+path/MIME type or a safe error code. After a compatible provider returns an image
+URL, DNS and HTTP download failures (including an explicitly enabled fake-IP
+transport) report `IMAGE_DOWNLOAD_FAILED` instead of `IMAGE_REQUEST_FAILED`;
+cancellation, timeout, unsafe URLs and image-size errors retain their existing
+codes. Neither the raw URL nor socket error is reported. An image host's HTTP
+401/403 does not cancel later generation operations as a provider authentication
+failure. A failed download does not mean the provider failed to generate the
+image or did not charge for it; do not automatically retry generation.
+For HTTP failures from the generation provider, bounded JSON responses
+(up to 16 KiB) can supply optional `providerCode` and `errorMessage` fields.
+Only retain the redacted diagnostic text (up to 1024 characters), never the raw
+body or headers. Display it as untrusted plain text next to the stable code.
+Missing or malformed diagnostics leave the code-only behavior unchanged.
+New files get unique names in session scratch;
 editing never overwrites its source. The tool result and transcript retain file
 references, not Base64. Existing bounded image reads and file viewers serve previews.
 Thrown local-tool errors preserve stable `errorCode` values across the real
@@ -180,6 +220,11 @@ operation; no automatic retry may duplicate a billable image request. Batch
 workers preserve output order, propagate cancellation/timeouts, and bound download
 sizes and URL safety. Returned text, response ID and operation usage survive the
 artifact projection. Multiple images from one response count as one operation.
+
+Native OpenRouter models use the route Pi's catalog publishes for each model:
+chat completions (`openrouter-chat-images`) or `POST /images`
+(`openrouter-images`, Pi 1.8+). An OpenRouter model id missing from the catalog
+keeps chat completions.
 
 A signed-in ChatGPT (Codex) account is the one OAuth candidate: its
 `gpt-image-2.5` and `gpt-image-2` models are offered next to the models a

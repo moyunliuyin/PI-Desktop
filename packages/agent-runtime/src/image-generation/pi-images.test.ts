@@ -30,6 +30,27 @@ it("dispatches native OpenRouter through Pi once, preserving every image, text a
   expect(operations[0]).toMatchObject({ text: ["Two views"], responseId: "response-1", usage: { inputTokens: 10, outputTokens: 20 } });
 });
 
+it("dispatches each catalogued OpenRouter image model to the route Pi publishes for it", async () => {
+  const catalog = openrouterProvider().getAllModels!().filter((model): model is ImageModel<string> => model.type === "image");
+  const imagesRoute = catalog.find(model => model.api === "openrouter-images");
+  const chatRoute = catalog.find(model => model.api === "openrouter-chat-images");
+  expect(imagesRoute && chatRoute).toBeDefined();
+
+  const imagesTransport = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ data: [{ b64_json: png, media_type: "image/png" }] }));
+  const imagesBinding = createImageBinding({ ...endpoint, vendorKey: "openrouter", modelId: imagesRoute!.id, nativeModel: imagesRoute });
+  const imagesResults = await generateImageBatch({ binding: imagesBinding, input, signal: signal(), save, fetchImpl: imagesTransport });
+  expect(imagesResults.map(item => item.status)).toEqual(["succeeded"]);
+  expect(imagesTransport).toHaveBeenCalledTimes(1);
+  expect(String(imagesTransport.mock.calls[0][0])).toBe(`${endpoint.baseUrl}/images`);
+  expect(JSON.parse(String(imagesTransport.mock.calls[0][1]?.body))).toMatchObject({ model: imagesRoute!.id, prompt: "draw" });
+
+  const chatTransport = vi.fn<typeof fetch>().mockResolvedValue(nativeResponse());
+  const chatBinding = createImageBinding({ ...endpoint, vendorKey: "openrouter", modelId: chatRoute!.id, nativeModel: chatRoute });
+  const chatResults = await generateImageBatch({ binding: chatBinding, input, signal: signal(), save, fetchImpl: chatTransport });
+  expect(chatResults.map(item => item.status)).toEqual(["succeeded", "succeeded"]);
+  expect(String(chatTransport.mock.calls[0][0])).toBe(`${endpoint.baseUrl}/chat/completions`);
+});
+
 it("never retries native billable failures or falls back to the OpenAI adapter", async () => {
   for (const status of [401, 429, 500]) {
     const transport = vi.fn<typeof fetch>().mockImplementation(async () => new Response("secret", { status }));
@@ -111,6 +132,33 @@ const codexAccount = {
   authKind: "oauth",
   resolveAuth: async () => ({ apiKey: "codex-account-token" }),
 };
+
+it("overrides Codex auto size on both routes without retrying unsupported output options", async () => {
+  const transport = vi.fn<typeof fetch>(async () => Response.json({ data: [{ b64_json: png }] }));
+  const output = { prompt: "portrait", size: "2160x3840", quality: "high", background: "opaque" };
+  const results = await generateImageBatch({ endpoint: codexAccount, signal: signal(), save, fetchImpl: transport,
+    input: { items: [output, { ...output, images: ["source.png"] }, { ...output, quality: "max" }, { ...output, output_format: "webp" }] },
+    loadImages: async () => [{ bytes: Buffer.from(png, "base64"), mimeType: "image/png", extension: "png" }],
+  });
+  expect(results.map(r => r.errorCode)).toEqual([undefined, undefined, "IMAGE_UNSUPPORTED_QUALITY", "IMAGE_UNSUPPORTED_FORMAT"]);
+  expect(transport).toHaveBeenCalledTimes(2);
+  for (const [, init] of transport.mock.calls) expect(JSON.parse(String(init?.body))).toMatchObject(output);
+});
+
+it("maps OpenRouter tier, aspect and quality to chat config, but exact pixels to the Images body", async () => {
+  const chat = vi.fn<typeof fetch>().mockResolvedValue(nativeResponse());
+  await generateImageBatch({ endpoint: { ...endpoint, vendorKey: "openrouter" }, signal: signal(), save, fetchImpl: chat,
+    input: { items: [{ prompt: "cover", resolution: "4K", aspect_ratio: "9:16", quality: "high" }] } });
+  expect(JSON.parse(String(chat.mock.calls[0][1]?.body)).image_config).toEqual({ image_size: "4K", aspect_ratio: "9:16", quality: "high" });
+  const nativeModel = openrouterProvider().getAllModels!().find((m): m is ImageModel<string> => m.type === "image" && m.api === "openrouter-images")!;
+  const images = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ data: [{ b64_json: png, media_type: "image/png" }] }));
+  const output = { prompt: "cover", size: "2160x3840", quality: "high", output_format: "png" };
+  await generateImageBatch({ endpoint: { ...endpoint, vendorKey: "openrouter", modelId: nativeModel.id, nativeModel },
+    signal: signal(), save, fetchImpl: images, input: { items: [output] } });
+  const body = JSON.parse(String(images.mock.calls[0][1]?.body));
+  expect(body).toMatchObject(output);
+  expect(body).not.toHaveProperty("resolution");
+});
 
 it("serves a signed-in Codex account's image model on the vendor's Codex routes", async () => {
   const transport = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ data: [{ b64_json: png }] }));

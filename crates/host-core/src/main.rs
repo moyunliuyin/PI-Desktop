@@ -3,6 +3,7 @@ mod agent_capabilities;
 mod artifacts;
 mod audit;
 mod background_tasks;
+mod browser_keychain;
 mod computer;
 mod config_sync;
 mod data_relocation;
@@ -10,6 +11,7 @@ mod db;
 mod file_batches;
 mod file_resources;
 mod keyboard;
+mod local_time;
 mod mcp_servers;
 mod mode_runs;
 mod network_policy;
@@ -17,20 +19,30 @@ mod network_proxy;
 mod notifications;
 mod permissions;
 mod plans;
+mod plugin_agent;
 mod plugin_sessions;
 mod plugin_usage;
 mod plugins;
+mod provider_retry;
 mod providers;
+mod retired_settings;
 mod review;
 mod rpc;
 mod scheduled;
 mod scratch;
 mod secrets;
+mod session_artifacts;
 mod session_collaboration;
+mod session_experts;
+mod session_goals;
 mod session_search;
 mod session_worktrees;
 mod sessions;
+#[cfg(any(windows, test))]
+mod ssh_askpass;
 mod state;
+mod task_slot;
+mod timestamps;
 mod todos;
 mod tool_budget;
 mod tools;
@@ -55,6 +67,10 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    #[cfg(windows)]
+    if std::env::var_os("PI_DESKTOP_SSH_ASKPASS_PIPE").is_some() {
+        return ssh_askpass::run().await;
+    }
     if data_relocation::run_cli()? {
         return Ok(());
     }
@@ -114,6 +130,8 @@ async fn main() -> anyhow::Result<()> {
             // (D671): live transcripts still reference their cards.
             visualizations::sweep(&data_dir, &live);
             review::sweep(&data_dir, &live);
+            session_artifacts::sweep(&st.db, &live);
+            tools::hashline::sweep(&data_dir, &live);
         }
     }
     // Drop half-created worktrees, mark vanished ones, repair links after a

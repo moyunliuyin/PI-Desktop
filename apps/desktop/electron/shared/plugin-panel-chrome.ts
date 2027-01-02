@@ -25,6 +25,11 @@ export type PluginPanelTheme = "light" | "dark";
  * not resolve it, which the panel renderer treats as "follow the OS".
  * `pluginTheme` carries the active contributed theme's sanitized CSS so a
  * panel can mirror the app's custom palette exactly.
+ *
+ * `fontScale` is the Appearance type scale the app is painting (D343 / ADR
+ * 0180) and is always filled by the host; it stays optional so the shape
+ * matches the public SDK type. A page docked by the host is already zoomed by
+ * this factor, so it is a value for non-CSS logic, never a CSS multiplier.
  */
 export type PluginAppearance = {
   /** Raw preference stored in AppSettings.theme. */
@@ -33,6 +38,8 @@ export type PluginAppearance = {
   base: "light" | "dark" | "system";
   /** Active app language tag (e.g. "en", "zh-CN"). */
   locale: string;
+  /** Appearance type scale (1 = product default); the host always sets it. */
+  fontScale?: number;
   /** The active contributed theme, when the preference selects one. */
   pluginTheme: { id: string; base: "light" | "dark"; css: string } | null;
 };
@@ -107,4 +114,131 @@ export function isPluginPanelWindowControlAction(
       value as PluginPanelWindowControlAction,
     )
   );
+}
+
+export type PluginPanelChromeLabels = {
+  toolbar: string;
+  minimize: string;
+  maximize: string;
+  restore: string;
+  close: string;
+  safeArea: string;
+};
+
+/**
+ * Resolve host-owned plugin panel window control labels for every shipped UI
+ * locale without pulling the full renderer i18n bundle into the sandboxed
+ * preload.
+ */
+export function resolvePluginPanelChromeLabels(
+  input: string,
+): PluginPanelChromeLabels {
+  const locale = input.replaceAll("_", "-").toLowerCase();
+  const traditionalChinese =
+    locale === "zh-tw" ||
+    locale.startsWith("zh-tw-") ||
+    locale === "zh-hant" ||
+    locale.startsWith("zh-hant-") ||
+    locale === "zh-hk" ||
+    locale.startsWith("zh-hk-") ||
+    locale === "zh-mo" ||
+    locale.startsWith("zh-mo-");
+  if (traditionalChinese) {
+    return {
+      toolbar: "外掛面板視窗控制項",
+      minimize: "最小化",
+      maximize: "最大化",
+      restore: "還原",
+      close: "關閉",
+      safeArea: "開發提示 · 頂部 46px 為拖曳區",
+    };
+  }
+  if (locale === "ja" || locale.startsWith("ja-")) {
+    return {
+      toolbar: "プラグインパネルのウィンドウ操作",
+      minimize: "最小化",
+      maximize: "最大化",
+      restore: "元に戻す",
+      close: "閉じる",
+      safeArea: "開発ヒント · 上部 46px はドラッグ専用",
+    };
+  }
+  if (locale.startsWith("ko")) {
+    return {
+      toolbar: "플러그인 패널 창 컨트롤",
+      minimize: "최소화",
+      maximize: "최대화",
+      restore: "복원",
+      close: "닫기",
+      safeArea: "개발 안내 · 상단 46px는 드래그 전용",
+    };
+  }
+  if (locale.startsWith("tr")) {
+    return {
+      toolbar: "Eklenti paneli pencere denetimleri",
+      minimize: "Küçült",
+      maximize: "Büyüt",
+      restore: "Geri yükle",
+      close: "Kapat",
+      safeArea: "Geliştirici ipucu · üst 46 piksel yalnızca sürükleme alanıdır",
+    };
+  }
+  if (locale.startsWith("de")) {
+    return {
+      toolbar: "Plugin-Panel-Fenstersteuerung",
+      minimize: "Minimieren",
+      maximize: "Maximieren",
+      restore: "Wiederherstellen",
+      close: "Schließen",
+      safeArea: "Entwicklerhinweis · die oberen 46 px dienen nur zum Ziehen",
+    };
+  }
+  if (locale.startsWith("es")) {
+    return {
+      toolbar: "Controles de ventana del panel del complemento",
+      minimize: "Minimizar",
+      maximize: "Maximizar",
+      restore: "Restaurar",
+      close: "Cerrar",
+      safeArea: "Aviso de desarrollo · los 46 px superiores son solo para arrastrar",
+    };
+  }
+  if (locale.startsWith("fr")) {
+    return {
+      toolbar: "Contrôles de fenêtre du panneau du plugin",
+      minimize: "Réduire",
+      maximize: "Agrandir",
+      restore: "Restaurer",
+      close: "Fermer",
+      safeArea: "Indication de développement · les 46 px supérieurs servent uniquement au déplacement",
+    };
+  }
+  if (locale.startsWith("pt")) {
+    return {
+      toolbar: "Controles de janela do painel do plugin",
+      minimize: "Minimizar",
+      maximize: "Maximizar",
+      restore: "Restaurar",
+      close: "Fechar",
+      safeArea: "Dica de desenvolvimento · os 46px superiores são apenas para arrastar",
+    };
+  }
+  if (locale.startsWith("zh")) {
+    return {
+      toolbar: "插件面板窗口控制",
+      minimize: "最小化",
+      maximize: "最大化",
+      restore: "还原",
+      close: "关闭",
+      safeArea: "开发提示 · 顶部 46px 为拖拽区",
+    };
+  }
+  return {
+    toolbar: "Plugin panel window controls",
+    minimize: "Minimize",
+    maximize: "Maximize",
+    restore: "Restore",
+    close: "Close",
+    safeArea: "Dev hint · top 46px is drag-only",
+  };
 }

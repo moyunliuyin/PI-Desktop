@@ -19,7 +19,12 @@ import { withReviewChangeState } from "../../lib/workspace-review";
 import { settleStoppedAssistantMetrics } from "../../lib/context-usage";
 import type { AppState } from "../app-state";
 import type { SessionRuntime } from "../runtime/session-runtime";
-import { prepareTranscriptAction } from "../runtime/transcript-action";
+import {
+  readBoundedTailRecovery,
+  readEditableUserMessage,
+  resolveRetryPromptRoot,
+  resolveUserCutWindow,
+} from "../runtime/transcript-action";
 import type { StoreAccess } from "./types";
 
 export type TranscriptSliceDependencies = StoreAccess & {
@@ -49,7 +54,6 @@ export function createTranscriptSlice({
   | "prepareUserMessageEdit"
   | "retryLastPrompt"
   | "clearError"
-  | "activateMessageRevision"
   | "deleteMessage"
   | "rollbackWorkspaceChange"
   | "abort"
@@ -98,66 +102,39 @@ export function createTranscriptSlice({
 
     retryAssistantMessage: async (messageId) => {
       if (!canEdit()) return;
-      const prepared = await prepareTranscriptAction({ get, set }, runtime, messageId);
-      const state = get();
-      if (!prepared || state.activeSessionId !== prepared.activeSessionId || state.isRunning) return;
-      const index = state.messages.findIndex((message) => message.id === messageId);
-      if (index < 0) return;
-      const target = state.messages[index];
-      if (target.role !== "assistant") return;
-      let userIndex = -1;
-      for (let i = index - 1; i >= 0; i -= 1) {
-        const candidate = state.messages[i];
-        if (
-          candidate.role === "user" &&
-          (candidate.content.trim() || candidate.attachments?.length)
-        ) {
-          userIndex = i;
-          break;
-        }
-      }
-      if (userIndex < 0) return;
-      const root = state.messages[userIndex];
+      const root = await resolveRetryPromptRoot({ get }, api.getSession, messageId);
+      if (!root) return;
       await get().editUserMessage(root.id, root.content, root.attachments);
     },
 
     prepareUserMessageEdit: async (messageId, signal) => {
       if (!canEdit()) return null;
-      const prepared = await prepareTranscriptAction({ get, set }, runtime, messageId, signal);
-      const state = get();
-      if (!prepared || state.activeSessionId !== prepared.activeSessionId || state.isRunning) return null;
-      const message = state.messages.find((candidate) => candidate.id === messageId);
-      return message?.role === "user" && !message.sessionMessage ? message : null;
+      return readEditableUserMessage({ get }, api.getSession, messageId, signal);
     },
 
     editUserMessage: async (messageId, content, attachments) => {
       if (!canEdit()) return false;
-      const prepared = await prepareTranscriptAction({ get, set }, runtime, messageId);
+      const cut = await resolveUserCutWindow({ get }, api.getSession, messageId);
+      if (!cut) return false;
+      const { sessionId, target, kept, window } = cut;
       const state = get();
-      if (!prepared || state.activeSessionId !== prepared.activeSessionId || state.isRunning) return false;
-      const sessionId = state.activeSessionId;
-      if (!sessionId) return false;
+      if (state.activeSessionId !== sessionId || state.isRunning) return false;
       if (state.pendingPlans[sessionId]?.status === "pending") return false;
       const prompt = content.trim();
-      const userIndex = state.messages.findIndex(
-        (message) => message.id === messageId,
-      );
-      if (userIndex < 0 || state.messages[userIndex].role !== "user") return false;
       if (
         !prompt &&
-        !(attachments ?? state.messages[userIndex].attachments)?.length
+        !(attachments ?? target.attachments)?.length
       ) {
         return false;
       }
       const promptAttachments = promptAttachmentsFromMessage(
-        attachments ?? state.messages[userIndex].attachments,
+        attachments ?? target.attachments,
       );
-      const kept = state.messages.slice(0, userIndex);
-      const truncateFromMessageId = state.messages[userIndex].id;
+      const truncateFromMessageId = target.id;
       const optimisticMessage = optimisticUserMessage(
         crypto.randomUUID(),
         prompt,
-        (attachments ?? state.messages[userIndex].attachments ?? [])
+        (attachments ?? target.attachments ?? [])
           // A session reference re-resolves from its link text on send; it is
           // not an optimistic file reference.
           .filter(isRenderableAttachment)
@@ -171,6 +148,19 @@ export function createTranscriptSlice({
 
       set((current) => ({
         messages: [...kept, optimisticMessage],
+        ...(window
+          ? {
+              sessionHistory: {
+                ...current.sessionHistory,
+                [sessionId]: window,
+              },
+            }
+          : {}),
+        ...(current.transcriptViews?.[sessionId]
+          ? {
+              transcriptViews: withoutRecordKey(current.transcriptViews, sessionId),
+            }
+          : {}),
         isRunning: true,
         error: null,
         errorCode: null,
@@ -192,12 +182,20 @@ export function createTranscriptSlice({
         return true;
       } catch (error) {
         try {
-          const detail = await api.getSession(sessionId);
+          const recovered = await readBoundedTailRecovery(api.getSession, sessionId);
           set((current) => ({
             messages:
               current.activeSessionId === sessionId
-                ? detail.session?.messages ?? kept
+                ? recovered?.messages ?? kept
                 : current.messages,
+            ...(current.activeSessionId === sessionId && recovered
+              ? {
+                  sessionHistory: {
+                    ...current.sessionHistory,
+                    [sessionId]: recovered.window,
+                  },
+                }
+              : {}),
             isRunning:
               current.activeSessionId === sessionId ? false : current.isRunning,
             runningSessions: { ...current.runningSessions, [sessionId]: false },
@@ -303,62 +301,6 @@ export function createTranscriptSlice({
     },
 
     clearError: () => set({ error: null, errorCode: null, errorRetriable: null }),
-
-    activateMessageRevision: async (rootUserId, revisionIndex) => {
-      if (!canEdit()) return;
-      let state = get();
-      if (state.isRunning) return;
-      const sessionId = state.activeSessionId;
-      if (!sessionId) return;
-      if (state.sessionHistory[sessionId]?.hasMoreBefore) {
-        const fullMessages = await runtime.loadFullSessionMessages(sessionId);
-        if (!fullMessages || get().activeSessionId !== sessionId) return;
-        set((current) =>
-          current.activeSessionId === sessionId && !current.isRunning
-            ? {
-                messages: fullMessages,
-                sessionHistory: {
-                  ...current.sessionHistory,
-                  [sessionId]: { messageStart: 0, hasMoreBefore: false },
-                },
-              }
-            : {},
-        );
-        state = get();
-      }
-      const rootIndex = state.messages.findIndex((message) => message.id === rootUserId);
-      if (rootIndex < 0) return;
-      const root = state.messages[rootIndex];
-      const revisionFamilyId = root.revisionRootId || root.id;
-      try {
-        const result = await api.activateSessionRevision({
-          sessionId,
-          rootUserId: revisionFamilyId,
-          revisionIndex,
-          requireCanonicalPrefix: true,
-        });
-        set((current) => ({
-          messages:
-            current.activeSessionId === sessionId && !current.isRunning
-              ? result.messages
-              : current.messages,
-          sessionHistory:
-            current.activeSessionId === sessionId && !current.isRunning
-              ? {
-                  ...current.sessionHistory,
-                  [sessionId]: { messageStart: 0, hasMoreBefore: false },
-                }
-              : current.sessionHistory,
-          error: null,
-          errorCode: null,
-        }));
-      } catch (error) {
-        set({
-          error: error instanceof Error ? error.message : String(error),
-          errorCode: (error as { code?: string })?.code ?? null,
-        });
-      }
-    },
 
     deleteMessage: async (messageId) => {
       if (!canEdit()) return;
@@ -480,14 +422,15 @@ export function createTranscriptSlice({
       }
     },
 
-    abort: async () => {
+    abort: async (scope?: "turn" | "all") => {
+      const abortScope = scope === "all" ? "all" : "turn";
       const stateBeforeAbort = get();
       const sessionId = stateBeforeAbort.activeSessionId;
       if (!sessionId) return;
       const target = stateBeforeAbort.sessions.find((session) => session.id === sessionId);
       if (!sessionAllows(target, "canStop")) return;
       if (target?.source === "pi-native" || isRemoteSession(target)) {
-        await api.abort(sessionId);
+        await api.abort(sessionId, { scope: abortScope });
         runtime.submittedComposerDrafts.delete(sessionId);
         set((current) => ({
           runningSessions: { ...current.runningSessions, [sessionId]: false },
@@ -535,9 +478,9 @@ export function createTranscriptSlice({
       const pendingForSession = sessionPermissions(
         stateBeforeAbort.pendingPermissions,
         sessionId,
-      );
+      ).filter((permission) => abortScope === "all" || !permission.parentToolCallId);
       const [abortResult, ...denials] = await Promise.allSettled([
-        api.abort(sessionId),
+        api.abort(sessionId, { scope: abortScope }),
         ...pendingForSession.map((permission) =>
           api.resolvePermission({
             requestId: permission.requestId,
@@ -573,12 +516,22 @@ export function createTranscriptSlice({
         throw abortResult.reason;
       }
       set((current) => ({
-        pendingPermissions: clearSessionPermissions(
-          current.pendingPermissions,
-          sessionId,
-        ),
+        pendingPermissions:
+          abortScope === "all"
+            ? clearSessionPermissions(current.pendingPermissions, sessionId)
+            : pendingForSession.reduce(
+                (permissions, permission) =>
+                  removePermission(permissions, sessionId, permission.requestId),
+                current.pendingPermissions,
+              ),
       }));
       const state = get();
+      if (abortScope === "turn" && abortResult.value && typeof abortResult.value === "object" &&
+          "requestPending" in abortResult.value && abortResult.value.requestPending === true) {
+        submittedDraft?.resolveAbort?.(false);
+        if (runtime.submittedComposerDrafts.get(sessionId) === submittedDraft) runtime.submittedComposerDrafts.delete(sessionId);
+        return;
+      }
       if (state.activeSessionId !== sessionId) {
         submittedDraft?.resolveAbort?.(false);
         runtime.submittedComposerDrafts.delete(sessionId);

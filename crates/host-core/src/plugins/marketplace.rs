@@ -93,18 +93,6 @@ impl PluginManager {
         self.market_channel == MarketChannel::Official && market_source_env_override().is_none()
     }
 
-    /// Make the install that is about to run cancellable.
-    ///
-    /// The token is held here rather than passed around, because the cancel
-    /// action arrives as its own RPC while the install is still running.
-    pub(crate) fn set_install_cancel(&mut self, token: Option<CancelToken>) {
-        match &token {
-            Some(value) => super::progress::arm_active_cancel(value),
-            None => super::progress::disarm_active_cancel(),
-        }
-        self.install_cancel = token;
-    }
-
     pub(crate) fn market_cache_meta_path(&self) -> PathBuf {
         self.data_dir.join("plugins/market/cache-meta.json")
     }
@@ -236,9 +224,9 @@ impl PluginManager {
             if let Ok(meta_raw) = fs::read_to_string(&meta_path) {
                 if let Ok(meta) = serde_json::from_str::<Value>(&meta_raw) {
                     let fetched_at = meta.get("fetchedAt").and_then(|v| v.as_str()).unwrap_or("");
-                    if let Ok(ts) = chrono::DateTime::parse_from_rfc3339(fetched_at) {
-                        let age = Utc::now().signed_duration_since(ts.with_timezone(&Utc));
-                        if age.num_seconds() < 300 {
+                    if let Some(ts) = crate::timestamps::parse_utc(fetched_at) {
+                        let age = jiff::Timestamp::now().duration_since(ts);
+                        if age.as_secs() < 300 {
                             // Fresh enough; use cache.
                             let raw = fs::read_to_string(&cache_path)?;
                             let catalog: MarketCatalogFile = serde_json::from_str(&raw)
@@ -267,7 +255,7 @@ impl PluginManager {
         let meta = json!({
             "sourceUrl": catalog_url,
             "providerId": catalog.provider_id,
-            "fetchedAt": Utc::now().to_rfc3339(),
+            "fetchedAt": utc_now(),
             "pluginCount": catalog.plugins.len(),
             "metadataGeneration": CATALOG_METADATA_GENERATION,
         });
@@ -622,7 +610,7 @@ impl PluginManager {
             downloads: entry.downloads,
             updated_at: latest_version
                 .map(|v| v.published_at.clone())
-                .unwrap_or_else(|| Utc::now().to_rfc3339()),
+                .unwrap_or_else(utc_now),
             categories: entry.categories.clone(),
             permission_summary: latest_version
                 .map(|v| v.permissions.clone())

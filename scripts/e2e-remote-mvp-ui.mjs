@@ -26,7 +26,7 @@ try {
     } }],
     alias: {
       "@pi-desktop/shared": join(root, "packages/shared/src/index.ts"),
-      "@pi-desktop/i18n": join(root, "packages/i18n/src/index.ts"),
+      "@pi-desktop/i18n": join(root, "packages/i18n/src"),
       react: join(root, "apps/desktop/node_modules/react"),
       "react-dom": join(root, "apps/desktop/node_modules/react-dom"),
       "react-i18next": join(root, "apps/desktop/node_modules/react-i18next"),
@@ -62,7 +62,7 @@ app.whenReady().then(async () => {
   try {
     const code = await new Promise((resolve, reject) => { child.once("error", reject); child.once("exit", resolve); });
     assert.equal(code, 0, output);
-    assert.match(output, /REMOTE_MVP_UI.*"ok":true/, output);
+    assert.match(output, /REMOTE_MVP_UI.*"ok":true.*remote skills read-only and retry/, output);
     console.log(output.split("\n").find(line => line.startsWith("REMOTE_MVP_UI ")));
   } finally { clearTimeout(timer); }
 } finally { await rm(temp, { recursive: true, force: true }); }

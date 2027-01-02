@@ -1,13 +1,14 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { IpcMainInvokeEvent } from "electron";
-import { IPC, type PluginScenicThemesDestinationMeta, type PluginViewMeta } from "@pi-desktop/shared";
+import { IPC, type PluginScenicThemesDestinationMeta } from "@pi-desktop/shared";
 import { normalizeThemeAssetPath, pluginThemeId, resolvePluginLocalizedString, themeAssetUrl } from "@pi-desktop/plugin-sdk";
 import type { BrowserHost } from "../browser-host";
 import { BROWSER_PLUGIN_ID, BROWSER_VIEW_ID } from "../browser-host";
 import type { PluginRuntime } from "../plugin-runtime";
 import { resolveInsidePlugin as resolveInsidePluginRoot } from "../plugin-runtime";
 import { PluginViewHost, pluginViewKey } from "../plugin-view-host";
+import { listPluginViews } from "../plugin-view-catalog";
 import { PluginPanelHost } from "../plugin-panel-host";
 import type { PluginPanelTheme } from "../../shared/plugin-panel-chrome";
 import type { IpcRegistrar } from "./types";
@@ -104,9 +105,11 @@ export function registerPluginUiIpc({
       throw Object.assign(new Error("Plugin session context requires the main window's top frame"), { errorCode: "PERMISSION_DENIED" });
     }
   };
-  let selectedSession: { id: string; projectPath: string | null; bootId: string | null; frame: IpcMainInvokeEvent["senderFrame"]; live: () => boolean } | null = null;
+  let selectedSession: { id: string; projectPath: string | null; isolatedWorktree: boolean; bootId: string | null; frame: IpcMainInvokeEvent["senderFrame"]; live: () => boolean } | null = null;
   const cards = createPluginContextCards({ plugins, selection: () => selectedSession?.live() ? selectedSession : null,
-    currentWorkspacePath, pluginActiveInProject, locale: getUpdaterLocale });
+    currentWorkspacePath, pluginActiveInProject, locale: getUpdaterLocale,
+    sendRefresh: (sessionId, cards) => selectedSession?.frame?.send(IPC.event.pluginContextCardsChanged, { sessionId, cards }) });
+  plugins.setServices?.({ refreshContextCard: cards.refresh });
   registrar.handleWithEvent(IPC.invoke.pluginContextCardsRead, async (event, sessionId: unknown) => {
     assertShell(event);
     const frame = event.senderFrame;
@@ -132,7 +135,7 @@ export function registerPluginUiIpc({
     async (
       event,
       payload:
-        | { sessionId?: string | null; projectPath?: string | null; seq?: number | null; bootId?: string | null }
+        | { sessionId?: string | null; projectPath?: string | null; isolatedWorktree?: boolean | null; seq?: number | null; bootId?: string | null }
         | null,
     ) => {
       assertShell(event);
@@ -153,10 +156,17 @@ export function registerPluginUiIpc({
       }
       const projectPath =
         typeof payload?.projectPath === "string" ? payload.projectPath.trim() : "";
-      if (selectedSession?.id !== sessionId || selectedSession.projectPath !== (projectPath || null) || selectedSession.bootId !== bootId || !selectedSession.live()) {
+      const isolatedWorktree = payload?.isolatedWorktree === true;
+      if (
+        selectedSession?.id !== sessionId ||
+        selectedSession.projectPath !== (projectPath || null) ||
+        selectedSession.isolatedWorktree !== isolatedWorktree ||
+        selectedSession.bootId !== bootId ||
+        !selectedSession.live()
+      ) {
         const { sender, senderFrame } = event;
         const live = () => !sender.isDestroyed() && sender.mainFrame === senderFrame;
-        selectedSession = { id: sessionId, projectPath: projectPath || null, bootId, frame: senderFrame, live };
+        selectedSession = { id: sessionId, projectPath: projectPath || null, isolatedWorktree, bootId, frame: senderFrame, live };
         cards.selectionChanged();
       }
       setActivePluginSession({ sessionId, projectPath: projectPath || null });
@@ -172,7 +182,7 @@ export function registerPluginUiIpc({
     async (
       event,
       payload:
-        | { requestId?: unknown; shown?: unknown; reason?: unknown; revision?: unknown }
+        | { requestId?: unknown; shown?: unknown; reason?: unknown; revision?: unknown; action?: unknown; retained?: unknown }
         | null,
     ) => {
       registrar.assertMainWindowSender(event);
@@ -190,6 +200,8 @@ export function registerPluginUiIpc({
       settleComposerSuggestion({
         requestId,
         shown: payload?.shown === true,
+        ...(payload?.action === "regenerate" ? { action: "regenerate" } : {}),
+        ...(payload?.retained === true ? { retained: true } : {}),
         ...(reason ? { reason } : {}),
         ...(revision ? { revision } : {}),
       });
@@ -244,49 +256,9 @@ export function registerPluginUiIpc({
     },
   );
 
-  /**
-   * Work panel views a plugin contributes (ADR 0104).
-   *
-   * Unlike `pluginThemes`, this list *is* filtered by activation scope: a theme
-   * is one global app setting, but a view is something the plugin does inside a
-   * project, so a project-scoped plugin must not offer its view elsewhere.
-   */
   handle(IPC.invoke.pluginViews, async () => {
-    const workspacePath = currentWorkspacePath();
-    const views: PluginViewMeta[] = [];
-    for (const loaded of plugins.listLoaded()) {
-      const pluginId = loaded.manifest.id;
-      if (!loaded.permissions.has("ui.view")) continue;
-      if (!pluginActiveInProject(pluginId, workspacePath)) continue;
-      const contributed = loaded.manifest.contributes?.views ?? [];
-      contributed.forEach((view, index) => {
-        if (!view?.id || !view.entry) return;
-        // The manifest is validated at install, but a development plugin's
-        // files change under us; a missing entry must not become a blank pane.
-        if (!existsSync(join(loaded.path, view.entry))) return;
-        views.push({
-          pluginId,
-          viewId: view.id,
-          ref: pluginViewKey(pluginId, view.id),
-          title: resolvePluginLocalizedString(view.title, getUpdaterLocale(), view.id),
-          pluginName: loaded.manifest.name,
-          icon: view.icon,
-          ...(view.acceptsTranscriptSelection === true ? { acceptsTranscriptSelection: true } : {}),
-          placement: view.placement === "sidebar" ? "sidebar" : "workPanel",
-          scope: pluginViewScope(view),
-          order: Number.isFinite(view.order) ? Number(view.order) : index,
-        });
-      });
-    }
-    // Stable order across refreshes: declared order first, then plugin name, so
-    // the menu never reshuffles under the pointer when an unrelated plugin
-    // loads.
-    return views.sort(
-      (a, b) =>
-        a.order - b.order ||
-        a.pluginName.localeCompare(b.pluginName) ||
-        a.viewId.localeCompare(b.viewId),
-    );
+    const projectPath = currentWorkspacePath();
+    return listPluginViews({ plugins, activeIn: (pluginId) => pluginActiveInProject(pluginId, projectPath), locale: getUpdaterLocale() });
   });
 
   handle(IPC.invoke.pluginScenicThemesDestinations, async () => {
@@ -366,11 +338,20 @@ export function registerPluginUiIpc({
       location?: string;
       tabId?: string;
       selection?: string;
+      requestId?: string;
+      restoreOnly?: boolean;
     }) => {
       const pluginId = String(payload?.pluginId ?? "");
       const viewId = String(payload?.viewId ?? "");
       const sessionId = String(payload?.sessionId ?? "").trim();
       const location = String(payload?.location ?? "").trim();
+      const requestId = payload?.requestId;
+      if (requestId !== undefined && (typeof requestId !== "string" || !requestId.trim() || requestId.length > 256)) {
+        throw new Error("INVALID_ARGUMENT: invalid view open request id");
+      }
+      if (payload?.restoreOnly !== undefined && typeof payload.restoreOnly !== "boolean") {
+        throw new Error("INVALID_ARGUMENT: invalid view restore flag");
+      }
       const isBrowserView = pluginId === BROWSER_PLUGIN_ID && viewId === BROWSER_VIEW_ID;
       const loaded = plugins.getLoaded(pluginId);
       if (!loaded) throw new Error("plugin not loaded");
@@ -413,13 +394,15 @@ export function registerPluginUiIpc({
         locale: getUpdaterLocale(),
         theme: getPluginPanelTheme(),
         htmlPath,
+        detachedTitle: !isBrowserView && view.placement !== "sidebar" && loaded.permissions.has("ui.panel")
+          ? resolvePluginLocalizedString(view.title, getUpdaterLocale(), view.id) : undefined,
         composerFileLines: pluginViewKey(pluginId, viewId) === FILE_LINES_VIEW_KEY && canUseFileLineView(loaded),
         netDomains: loaded.manifest.net?.domains?.map((domain) => String(domain)),
         netAnyHost: loaded.permissions.has("net.anyHost"),
         // The browser view owns an address bar and its own history, so its
         // location keeps going through `browserHost`; every other contributed
         // view receives the opener's subject untouched (D320 follow-up).
-        ...(isBrowserView || !location ? {} : { location }),
+        ...(isBrowserView || !location ? {} : { location, requestId, restoreOnly: payload?.restoreOnly }),
         ...(selection === undefined ? {} : {
           selection: { sessionId, text: selection, isCurrentSession },
         }),

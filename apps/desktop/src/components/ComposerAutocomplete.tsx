@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useLayoutEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import type { ComposerCommand } from "@pi-desktop/shared";
 import type {
@@ -8,13 +8,20 @@ import type {
 import {
   IconBookOpen,
   IconBot,
+  IconChevronRight,
   IconFileText,
   IconFolder,
+  IconListChecks,
+  IconNewSession,
+  IconPanelRestore,
   IconPlug,
   IconSlash,
   IconSparkles,
+  IconTarget,
+  IconZap,
 } from "./icons";
 import { AnchoredMenu } from "./settings/AnchoredMenu";
+import { Button } from "./ui";
 
 /**
  * Composer autocomplete panel (D123–D125, spec 08 §11.8): full composer
@@ -45,7 +52,10 @@ function Highlighted({
   return <>{parts}</>;
 }
 
-const GROUP_KEYS: Record<ComposerCommand["kind"], string> = {
+type SlashVisualGroup = "task" | ComposerCommand["kind"];
+
+const GROUP_KEYS: Record<SlashVisualGroup, string> = {
+  task: "chat.slashGroupTasks",
   template: "chat.slashGroupTemplates",
   builtin: "chat.slashGroupApp",
   plugin: "chat.slashGroupPlugins",
@@ -54,10 +64,50 @@ const GROUP_KEYS: Record<ComposerCommand["kind"], string> = {
   mcp: "chat.slashGroupMcp",
 };
 
-function CommandIcon({ kind }: { kind: ComposerCommand["kind"] }) {
-  if (kind === "template") return <IconSlash size={14} />;
-  if (kind === "skill") return <IconBookOpen size={14} />;
-  if (kind === "plugin" || kind === "extension" || kind === "mcp") return <IconPlug size={14} />;
+const BUILTIN_I18N: Record<string, { titleKey: string; descKey: string; tone?: string }> = {
+  "builtin.task.plan": {
+    titleKey: "chat.slashCmdPlanTitle",
+    descKey: "chat.slashCmdPlanDesc",
+    tone: "is-plan",
+  },
+  "builtin.task.goal": {
+    titleKey: "chat.slashCmdGoalTitle",
+    descKey: "chat.slashCmdGoalDesc",
+    tone: "is-goal",
+  },
+  "builtin.session.new": {
+    titleKey: "chat.slashCmdNewTitle",
+    descKey: "chat.slashCmdNewDesc",
+  },
+  "builtin.agent.compact": {
+    titleKey: "chat.slashCmdCompactTitle",
+    descKey: "chat.slashCmdCompactDesc",
+  },
+  "builtin.session.fast": {
+    titleKey: "chat.slashCmdFastTitle",
+    descKey: "chat.slashCmdFastDesc",
+    tone: "is-fast",
+  },
+};
+
+function commandVisualGroup(command: ComposerCommand): SlashVisualGroup {
+  if (command.id === "builtin.task.plan" || command.id === "builtin.task.goal") {
+    return "task";
+  }
+  return command.kind;
+}
+
+function CommandIcon({ command }: { command: ComposerCommand }) {
+  if (command.id === "builtin.task.plan") return <IconListChecks size={14} />;
+  if (command.id === "builtin.task.goal") return <IconTarget size={14} />;
+  if (command.id === "builtin.session.new") return <IconNewSession size={14} />;
+  if (command.id === "builtin.agent.compact") return <IconPanelRestore size={14} />;
+  if (command.id === "builtin.session.fast") return <IconZap size={14} />;
+  if (command.kind === "template") return <IconSlash size={14} />;
+  if (command.kind === "skill") return <IconBookOpen size={14} />;
+  if (command.kind === "plugin" || command.kind === "extension" || command.kind === "mcp") {
+    return <IconPlug size={14} />;
+  }
   return <IconSparkles size={14} />;
 }
 
@@ -68,17 +118,32 @@ export function ComposerAutocomplete({
 }: {
   anchorRef: React.RefObject<HTMLElement | null>;
   ac: CompletionController;
-  onAccept: (index: number) => void;
+  onAccept: (index: number, browse?: boolean) => void;
 }) {
   const { t } = useTranslation();
   const listRef = useRef<HTMLDivElement>(null);
+  const tailRef = useRef<HTMLDivElement>(null);
+  const tailStart = ac.fileLoad?.batched ? ac.fileLoad.insertAt : ac.items.length;
+  const splitTail = tailStart < ac.items.length;
+  const highlightInTail = splitTail && ac.highlight >= tailStart;
 
+  const highlighted = ac.items[ac.highlight];
+  // Both identity and index matter: another batch can move a selected
+  // trailing action without changing which action is selected.
+  const highlightKey = highlighted?.kind === "path" ? `p:${highlighted.entry.absolutePath ?? highlighted.entry.path}`
+    : highlighted?.kind === "plugin" ? highlighted.row
+    : ac.highlight;
+  useLayoutEffect(() => {
+    if (listRef.current) listRef.current.scrollTop = 0;
+    if (tailRef.current) tailRef.current.scrollTop = 0;
+  }, [ac.fileLoad?.revision]);
   useEffect(() => {
     if (!ac.open) return;
-    listRef.current
+    const region = highlightInTail ? tailRef.current : listRef.current;
+    region
       ?.querySelector(`[data-ac-index="${ac.highlight}"]`)
       ?.scrollIntoView({ block: "nearest" });
-  }, [ac.open, ac.highlight]);
+  }, [ac.open, highlightKey, ac.highlight, highlightInTail, ac.fileLoad?.revision]);
 
   if (!ac.open) return null;
 
@@ -92,8 +157,8 @@ export function ComposerAutocomplete({
           : item.kind === "agent"
             ? `a:${item.agent.name}`
             : item.kind === "plugin"
-              ? `pl:${item.pluginId}:${index}`
-              : `p:${item.entry.path}`,
+              ? `pl:${item.pluginId}:${splitTail ? index - tailStart : index}`
+              : `p:${item.entry.absolutePath ?? item.entry.path}`,
       type: "button" as const,
       role: "option" as const,
       "aria-selected": active,
@@ -107,22 +172,32 @@ export function ComposerAutocomplete({
       onMouseMove: () => ac.setHighlight(index),
     };
     if (item.kind === "command") {
+      const builtinCopy = item.command.id ? BUILTIN_I18N[item.command.id] : undefined;
+      const localizedTitle = builtinCopy ? t(builtinCopy.titleKey) : null;
+      const description = builtinCopy ? t(builtinCopy.descKey) : item.command.description;
       return (
-        <button {...commonProps}>
-          <span className="composer-ac-icon">
-            <CommandIcon kind={item.command.kind} />
+        <button
+          {...commonProps}
+          data-command-id={item.command.id ?? undefined}
+          data-command-name={item.command.name}
+        >
+          <span className={`composer-ac-icon${builtinCopy?.tone ? ` ${builtinCopy.tone}` : ""}`}>
+            <CommandIcon command={item.command} />
           </span>
           <span className="composer-ac-name">
             /<Highlighted text={item.command.name} ranges={item.match.ranges} />
           </span>
-          {(item.command.kind === "skill" || item.command.kind === "mcp") && item.command.title !== item.command.name ? (
+          {localizedTitle ? (
+            <span className="composer-ac-label">{localizedTitle}</span>
+          ) : (item.command.kind === "skill" || item.command.kind === "mcp") &&
+            item.command.title !== item.command.name ? (
             <span className="composer-ac-hint">{item.command.title}</span>
           ) : null}
           {item.command.argumentHint ? (
             <span className="composer-ac-hint">{item.command.argumentHint}</span>
           ) : null}
-          {item.command.description ? (
-            <span className="composer-ac-desc">{item.command.description}</span>
+          {description ? (
+            <span className="composer-ac-desc">{description}</span>
           ) : null}
         </button>
       );
@@ -156,11 +231,11 @@ export function ComposerAutocomplete({
     const isDir = item.entry.kind === "dir";
     const name = item.entry.path.split("/").pop() ?? item.entry.path;
     const displayName = `${name}${isDir ? "/" : ""}`;
-    return (
+    const option = (
       <button
         {...commonProps}
         aria-label={item.entry.path}
-        title={item.entry.path}
+        title={item.entry.absolutePath ?? item.entry.path}
       >
         <span className="composer-ac-icon">
           {isDir ? <IconFolder size={14} /> : <IconFileText size={14} />}
@@ -169,27 +244,46 @@ export function ComposerAutocomplete({
         <span className="composer-ac-path">{item.entry.path}</span>
       </button>
     );
+    if (item.directoryAction !== "select-or-browse") return option;
+    const browseLabel = t("chat.browseDirectory", { name: item.entry.path });
+    return (
+      <div key={commonProps.key} className="composer-ac-directory">
+        {option}
+        <Button type="button" variant="ghost" className="composer-ac-browse" tabIndex={-1}
+          title={browseLabel} aria-label={browseLabel}
+          onMouseDown={(event) => event.preventDefault()}
+          onClick={() => onAccept(index, true)}>
+          {t("chat.browseDirectoryKey")} <IconChevronRight size={14} />
+        </Button>
+      </div>
+    );
   };
 
   const rows: React.ReactNode[] = [];
+  const tailRows: React.ReactNode[] = [];
   let lastGroup: string | null = null;
   // Files carry a heading only beside an Agents group (ADR 0346); a plain
   // `@` file list stays as it was.
   const hasAgents = ac.items.some((item) => item.kind === "agent");
   ac.items.forEach((item, index) => {
+    const regionRows = splitTail && index >= tailStart ? tailRows : rows;
     if ((item.kind === "agent" || (item.kind === "path" && hasAgents)) && lastGroup !== item.kind) {
       lastGroup = item.kind;
-      rows.push(
+      regionRows.push(
         <div key={`g:${item.kind}`} className="composer-model-group-label">
           {t(item.kind === "agent" ? "chat.mentionGroupAgents" : "chat.mentionGroupFiles")}
         </div>,
       );
     } else if (item.kind === "command") {
-      const group = item.command.kind;
+      const group = commandVisualGroup(item.command);
       if (group !== lastGroup) {
         lastGroup = group;
-        rows.push(
-          <div key={`g:${group}`} className="composer-model-group-label">
+        regionRows.push(
+          <div
+            key={`g:${group}`}
+            className="composer-model-group-label"
+            data-ac-group={group}
+          >
             {t(GROUP_KEYS[group])}
           </div>,
         );
@@ -197,13 +291,13 @@ export function ComposerAutocomplete({
     } else if (item.kind === "plugin" && lastGroup !== `plugin:${item.pluginId}`) {
       // A plugin's rows sit under its own name, after the host's.
       lastGroup = `plugin:${item.pluginId}`;
-      rows.push(
+      regionRows.push(
         <div key={`g:${lastGroup}`} className="composer-model-group-label">
           {item.pluginName}
         </div>,
       );
     }
-    rows.push(renderRow(item, index));
+    regionRows.push(renderRow(item, index));
   });
 
   const emptyKey =
@@ -233,13 +327,23 @@ export function ComposerAutocomplete({
       initialFocus="none"
       trigger={() => null}
     >
-      <div className="composer-ac-list" ref={listRef}>
+      <div className="composer-ac-list" ref={listRef} onScroll={(event) => {
+        const list = event.currentTarget;
+        if (ac.fileLoad?.hasMore && list.scrollHeight - list.scrollTop - list.clientHeight <= 64) {
+          ac.fileLoad.loadMore();
+        }
+      }}>
         {rows.length > 0 ? (
           rows
         ) : (
           <div className="composer-model-empty">{t(emptyKey)}</div>
         )}
       </div>
+      {splitTail ? (
+        <div className="composer-ac-tail" ref={tailRef}>
+          {tailRows}
+        </div>
+      ) : null}
       <div className="composer-ac-footer">
         <span>{t("chat.acHint")}</span>
         {ac.truncated ? (

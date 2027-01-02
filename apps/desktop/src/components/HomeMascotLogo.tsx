@@ -1,12 +1,15 @@
+import { useWindowActive } from "../lib/window-activity";
 import mascotMotionDarkUrl from "../assets/home-mascot-dark.gif";
 import mascotMotionLightUrl from "../assets/home-mascot-light.gif";
 import mascotStillDarkUrl from "../assets/home-mascot-still-dark.png";
 import mascotStillLightUrl from "../assets/home-mascot-still-light.png";
 
 export function HomeMascotLogo() {
+  const active = useWindowActive();
   return (
     <span
       className="home-mascot-logo"
+      data-active={active}
       data-testid="home-mascot-logo"
       aria-hidden="true"
     >

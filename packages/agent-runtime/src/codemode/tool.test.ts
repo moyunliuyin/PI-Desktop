@@ -66,6 +66,29 @@ function text(result: AgentToolResult<unknown>): string {
 }
 
 describe("codemode tool", () => {
+  it("rejects a binding replaced during hooks and admits the replacement only in the next script", async () => {
+    const executed: string[] = [];
+    const registered = (name: string, generation: string) => textTool(name, "sequential", async () => {
+      executed.push(generation);
+      return generation;
+    });
+    const tools = [registered("plugin_test", "previous")];
+    const { run } = harness(tools, { beforeToolCall: async () => {
+      if (tools.length === 1) tools.splice(0, 1, registered("plugin_test", "current"), registered("plugin_new", "added"));
+      return undefined;
+    } });
+    const first = await run(`
+      const errors = [];
+      try { await tools.plugin_test({}); } catch (error) { errors.push(error.message); }
+      try { await tools.plugin_new({}); } catch (error) { errors.push(error.message); }
+      return errors;
+    `);
+    expect(text(first)).toContain("changed or was deactivated");
+    expect(text(first)).toContain("does not exist");
+    expect(executed).toEqual([]);
+    await run("await tools.plugin_test({}); await tools.plugin_new({});");
+    expect(executed).toEqual(["current", "added"]);
+  });
   it("runs nested calls through the session pipeline and returns only script output", async () => {
     const read = textTool("Read", "parallel", async (args) => `contents of ${String(args.value)}`);
     const { run, emitted, tracked, settled } = harness([read]);
@@ -159,6 +182,28 @@ describe("codemode tool", () => {
     expect(max).toBe(1);
   });
 
+  it("hands scripts Host file results as objects with the raw file text", async () => {
+    const host = (name: string, result: unknown) => textTool(name, "parallel", async () =>
+      typeof result === "string" ? result : JSON.stringify(result, null, 2));
+    const window = { path: "a.log", tag: "1F2E", offset: 8, lineCount: 2, totalLines: 10, fileBytes: 90, truncated: false };
+    const { run } = harness([
+      host("Read", { ...window, content: "[a.log#1F2E]\n9:12:30 start\n10:[b.log#0000]" }),
+      host("Grep", "a hook replaced this result"),
+      host("Glob", { masked: true }),
+      host("Bash", { backgroundTaskId: "job-1", kind: "daemon" }),
+      host("plugin_report", { ok: true }),
+    ]);
+    const result = await run(`return [await tools.Read({}), await tools.Grep({}), await tools.Glob({}), await tools.Bash({}), await tools.plugin_report({}), await api("Read")];`);
+    const [read, grep, glob, bash, plugin, signature] = JSON.parse(text(result).split("Output:\n")[1] ?? "[]") as unknown[];
+    expect(read).toEqual({ ...window, content: "12:30 start\n[b.log#0000]\n" });
+    expect(bash).toEqual({ backgroundTaskId: "job-1", kind: "daemon" });
+    // Not the Host's result, or not a Host file tool: the text arrives unchanged.
+    expect(grep).toBe("a hook replaced this result");
+    expect(glob).toBe(JSON.stringify({ masked: true }, null, 2));
+    expect(plugin).toBe(JSON.stringify({ ok: true }, null, 2));
+    expect(signature).toContain("finalNewline?: false");
+  });
+
   it("rejects a failed call even when it carries structured content", async () => {
     const structured: AgentTool = {
       ...textTool("mcp_probe", "sequential", async () => "unused"),
@@ -231,7 +276,7 @@ describe("codemode tool", () => {
         signal?.addEventListener("abort", () => reject(new Error("aborted by host")), { once: true });
       });
     });
-    const { run } = harness([slow]);
+    const { run, emitted } = harness([slow]);
     const controller = new AbortController();
     const pending = run(`await tools.Bash({});`, controller.signal);
     await startedPromise;
@@ -240,6 +285,9 @@ describe("codemode tool", () => {
     expect(observed?.aborted).toBe(true);
     expect(result.isError).toBe(true);
     expect(result.details.errorKind).toBe("aborted");
+    expect(emitted.find(({ event }) => event.type === "tool_end")?.event).toMatchObject({
+      isError: true, result: { details: { errorKind: "aborted" } },
+    });
   });
 
   it("enforces the nested call cap", async () => {
@@ -315,6 +363,20 @@ describe("codemode tool", () => {
     expect(value.found).toEqual([{ name: "Read", description: "Read test tool" }]);
     expect(value.none).toEqual([]);
     expect(value.sample).toContain("Read");
+  });
+
+  it("looks up callable tool signatures with api() and dispatches the matching tool", async () => {
+    const read = textTool("Read", "parallel", async () => "fixture file");
+    const { run } = harness([read]);
+    const result = await run(`
+      const signatures = await api("read", "TaskStop");
+      return { signatures, contents: await tools.read({ value: "fixture.txt" }) };
+    `);
+    expect(result.isError).not.toBe(true);
+    expect(text(result)).toContain("fixture file");
+    expect(text(result)).toMatch(/Read.*value/s);
+    expect(text(result)).not.toContain("tools.TaskStop");
+    expect(result.details.calls.map((call) => call.name)).toEqual(["Read"]);
   });
 
   it("reports missing sandbox assets as a sandbox failure with no nested calls", async () => {

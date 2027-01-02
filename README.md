@@ -16,12 +16,14 @@ Local-first · Model-agnostic · Plugin-powered · macOS / Windows / Linux
 [![Downloads](https://img.shields.io/github/downloads/vastsa/PI-Desktop/total?label=downloads)](https://github.com/vastsa/PI-Desktop/releases)
 [![Stars](https://img.shields.io/github/stars/vastsa/PI-Desktop?style=flat\&label=stars)](https://github.com/vastsa/PI-Desktop/stargazers)
 [![CI](https://github.com/vastsa/PI-Desktop/actions/workflows/ci.yml/badge.svg)](https://github.com/vastsa/PI-Desktop/actions/workflows/ci.yml)
+[![Mobile App](https://img.shields.io/badge/Mobile%20App-AIUO%20%28iOS%20%7C%20Android%29-17181A)](https://github.com/AIUO-Net/aiuo-app)
 [![License](https://img.shields.io/github/license/vastsa/PI-Desktop)](LICENSE)
 [![Reddit](https://img.shields.io/badge/Reddit-r%2FAIUO-FF4500?logo=reddit\&logoColor=white)](https://www.reddit.com/r/AIUO/)
 
 <br />
 
 **[Download](https://github.com/vastsa/PI-Desktop/releases/latest)** ·
+[Mobile App](https://github.com/AIUO-Net/aiuo-app) ·
 [Documentation](https://pi-docs.aiuo.net/) ·
 [Build a Plugin](docs/plugin-development.md) ·
 [Screenshots](docs/guide/screenshots.md) ·
@@ -37,7 +39,7 @@ Local-first · Model-agnostic · Plugin-powered · macOS / Windows / Linux
 
 </div>
 
-> **Current release line: 0.24.x.**
+> **Stable release line: 0.25.x. Preview: 0.26.x.**
 
 ---
 
@@ -234,12 +236,12 @@ Or you can turn it into:
 
 ---
 
-## Three ways to work
+## Built-in modes
 
 <table>
 <tr>
 
-<td width="33%" valign="top">
+<td width="25%" valign="top">
 
 ### Agent
 
@@ -251,7 +253,19 @@ Best for day-to-day development.
 
 </td>
 
-<td width="33%" valign="top">
+<td width="25%" valign="top">
+
+### PTC
+
+**Batch tool calls in a script.**
+
+The agent can filter many files in a sandbox and return only the results you need. Each call keeps its permission checks.
+
+[Try `/ptc-mode`](docs/guide/ptc.md)
+
+</td>
+
+<td width="25%" valign="top">
 
 ### Plan
 
@@ -263,13 +277,13 @@ Best for refactors and high-risk changes.
 
 </td>
 
-<td width="33%" valign="top">
+<td width="25%" valign="top">
 
 ### Goal
 
 **Define the outcome. Let the agent choose the path.**
 
-Lock the objective and acceptance criteria, then let the agent drive execution.
+Send an objective. The agent works in stages and reports evidence before finishing.
 
 Best for complex and long-running tasks.
 
@@ -381,19 +395,59 @@ You can:
 
 ## Continue from your phone
 
-Leave PI-Desktop running and pick up the same work from a phone, tablet, or another computer's browser on the same network.
+Leave PI-Desktop running and pick up the same work from a phone, tablet, or another computer's browser — via the native **[AIUO Mobile App](https://github.com/AIUO-Net/aiuo-app)** (iOS / Android, end-to-end encrypted RACP over Noise) or directly in the browser on the same network.
 
-* Turn on **Settings → System → LAN WebUI** — it is off by default
+* **Native mobile app:** Pair iOS / Android with PI-Desktop or `aiuo-host` using **[AIUO](https://github.com/AIUO-Net/aiuo-app)** ([Download](https://github.com/AIUO-Net/aiuo-app/releases/latest))
+* **Browser WebUI:** Turn on **Settings → System → LAN WebUI** — it is off by default
 * Pair a browser by scanning a QR code or entering a one-time 6-digit code
 * Browse, search, and organize projects and sessions
 * Start a new session, send messages with files or images, queue prompts, or stop generation
 * Use **Attach files** in the composer; up to 5 files, 10 MiB each and 20 MiB per message
 * Switch the model for the next turn and answer the agent's ordinary questions
+* Manage models, plugins, MCP servers, skills, projects and scheduled tasks
+* Use the conversation's embedded browser and your plugins' pages; talk to Live Voice over HTTPS
 * Remove a paired device or turn the service off at any time
 
-Paired browsers follow the Desktop session's permission mode. Auto runs tools under the same policy as Desktop. When approval is required, a paired browser can choose **Allow once** or **Deny** for Bash, Write, and Edit in work it started. Turn this off per device under **Settings → System → LAN WebUI → Devices**. Plan / Goal approvals stay on Desktop. Using the WebUI keeps the current Desktop project and session open.
+The [phone and browser guide](docs/guide/phone-and-browser.md) lists what each access level allows.
 
-> **LAN only.** Traffic uses plain HTTP on your local network. PI-Desktop never opens router ports or sets up a tunnel.
+[PTC](docs/guide/ptc.md), Plan, Goal and Expert conversations work from the phone too; change their model on Desktop.
+
+Newly paired browsers get **Full control** by default. They can run commands, manage models and change settings on this computer. Pair only trusted devices. Under **Settings → System → LAN WebUI → Devices**, you can lower each device's access to **Operate and approve**, **Operate** or **View only**. Using the WebUI keeps the current Desktop project and session open.
+
+> **Trusted networks only.** LAN WebUI uses plain HTTP. Do not expose it to the internet through a reverse proxy or port forwarding. PI-Desktop never opens router ports or sets up a tunnel.
+
+**Away from home?** Connect both devices to the same private VPN. In **Settings → System → LAN WebUI**, select the computer's VPN IPv4 address before enabling the service. Open the exact URL shown, including `http://` and the port. Turning the service off to change networks signs out all devices; pair them again afterward.
+
+`FORBIDDEN_ORIGIN` means the request's `Host` or browser `Origin` did not match that address. A proxy domain can fail when opening the page or only when pairing. Use the displayed URL directly rather than rewriting these headers.
+
+### Public access through an HTTPS reverse proxy
+
+1. Under **Settings → System → Public WebUI**, turn on **Allow public access** and set a unique password of at least 15 characters. This is off by default and does not require LAN WebUI.
+2. On the **same computer**, point a dedicated HTTPS site at the displayed loopback upstream, not the LAN port. Use a trusted certificate for your domain or IP. No address registration is needed, including when the address changes.
+3. Open your own HTTPS URL and sign in with the password, not a pairing code. Changing the address requires a fresh sign-in. PI-Desktop does not provide a domain, certificate or tunnel.
+4. For the **AIUO phone app**, click **Pair phone app** in the same **Public WebUI** section, enter your HTTPS domain (for example `https://pi.example.com`), and scan the QR code — no LAN pairing or manual address edit required.
+
+Example Nginx `location` inside an **HTTPS-only** server, using the default upstream. Forward WebSocket upgrades so the WebUI can connect. Preserve the original `Origin` and `Host` (including any port), overwrite the forwarded scheme at the TLS proxy, and append the real client address to `X-Forwarded-For`:
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:37181;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_buffering off;
+    proxy_cache off;
+    proxy_read_timeout 90s;
+    client_max_body_size 21m;
+}
+```
+
+The listener allows five wrong passwords per client address in a rolling minute and answers `LOGIN_LIMIT` (429) for that address only; a correct login clears it. It reads only the rightmost valid `X-Forwarded-For` entry, which the proxy appends. If the header is missing or unusable, every request falls back to the loopback address and shares one bucket, so a blocked client would delay the others. The count lives in memory, is bounded, and is cleared by a restart or password change.
+
+**Treat the password as access to your computer.** Anyone who signs in gets **Full control** by default, including access to local projects and chats, command execution and settings. Limit sign-in attempts at your proxy too and never log credentials. Public sessions expire after 12 hours or on Desktop restart. Rotate the password to sign everyone out and prevent reuse; removing a device alone does not change the password. Turning public access off removes the password. Also remove the proxy route when no longer needed.
 
 ---
 
@@ -571,7 +625,7 @@ Choose a local repository
 
 **Start working**
 
-Agent / Plan / Goal
+Agent / PTC / Plan / Goal
 
 </td>
 
@@ -596,6 +650,13 @@ Agent / Plan / Goal
 | Linux    | x64 / ARM64   | `.AppImage` / `.deb` / `.rpm` / `.asar` |
 
 macOS releases are signed with a Developer ID certificate and notarized by Apple.
+
+### Mobile companion
+
+| Platform | Distribution | Download |
+| -------- | ------------ | -------- |
+| Android  | Signed `.apk` | [AIUO Releases](https://github.com/AIUO-Net/aiuo-app/releases/latest) |
+| iOS      | TestFlight / Build from Source | [AIUO Repository](https://github.com/AIUO-Net/aiuo-app) |
 
 <details>
 <summary><strong>Linux Compatibility</strong></summary>

@@ -91,6 +91,14 @@ The application categories are:
   entry with the Electron exit `reason` and `exitCode`, plus whether the current
   main window was reloaded. Clean exits are informational; unexpected exits are
   warnings.
+  An Electron `unresponsive` signal in the foreground records
+  `renderer.unresponsive` immediately, without forcing a reload.
+  A native recovery prompt records `renderer.stall` with the trigger
+  (`event-loop`, `animation-frame`, or manual `tray`), probe age, running
+  turn count, and available renderer/GPU process IDs and working sets.
+  `renderer.stall.recovery` records a confirmed request before termination;
+  `renderer.stall.failed` identifies the failed operation. These records
+  contain no conversation content, screenshots, URLs, or session IDs.
 
 - `runtime` — host/sidecar lifecycle, uncategorized child output, and
   main-process `uncaughtException` / `unhandledRejection` records
@@ -144,6 +152,17 @@ record.
 - host/agent spawn, handshake, and unexpected exit;
 - session create/delete;
 - prompt accepted/aborted;
+- `agent.turn.failed` records the failed event's own `turnId` at the top level
+  when provided, never the current session turn as a fallback. For local
+  request preparation, `data.details.source` carries only the fixed diagnostic
+  value specified in [08-error-codes](08-error-codes.md#local-request-preparation-failures),
+  alongside the existing origin, phase, and optional cause name. No prompt,
+  request payload, original exception text, or stack is added; stale events
+  remain unable to finalize a newer turn. The headless Host uses its existing
+  `agent turn failed` message in `logs/aiuo-host.log`: its `data.turnId` is the
+  event's own identifier, and `data.details` contains only local origin,
+  preparation phase, and an allowlisted source when known. It does not copy
+  arbitrary error details or change turn finalization.
 - failed context compaction: one `session.compaction.failed` record and one
   `session.compaction.request_shape` record per summary request. The failure
   record carries only provider/model identifiers, closed-vocabulary failure

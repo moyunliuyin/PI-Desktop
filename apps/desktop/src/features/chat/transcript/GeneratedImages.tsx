@@ -1,15 +1,43 @@
-import { useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { UiMessage } from "@pi-desktop/shared";
-import { useReferencedImageDataUrl } from "../../../lib/use-referenced-image-data-url";
+import { useOpenChatFileRef } from "../../../hooks/use-preview-target";
+import { api } from "../../../lib/api";
+import { ReferencedImageScope, useReferencedImageDataUrl } from "../../../lib/use-referenced-image-data-url";
 import { toolResultPayload } from "../../../lib/tool-presentation";
+import { useSlotSessionId } from "../../../plugins/renderer-slots/use-slots";
 import { useAppStore } from "../../../stores/app-store";
 import { Button, TooltipButton } from "../../../components/ui";
 import { IconDownload } from "../../../components/icons";
 import { CopyGeneratedImageButton, useGeneratedImageContextMenu } from "./CopyGeneratedImageButton";
-import { GeneratedImageViewer } from "./GeneratedImageViewer";
-import { GeneratedImageThumbnail, type GeneratedImageRef } from "./GeneratedImageThumbnail";
+import { ImageViewer } from "./ImageViewer";
+import { ImageViewerThumbnail, type LocalImageViewerItem } from "./ImageViewerThumbnail";
 import { generatedImageDownloadName } from "./generated-image-download";
+
+type GeneratedImageRef = { path: string; mimeType?: string; index: number };
+
+/** A generated file opens in the side panel by path and reveals without completion. */
+function useGeneratedImageViewerItem() {
+  const { t } = useTranslation();
+  const paneSessionId = useSlotSessionId();
+  const sessionId = useAppStore((state) => paneSessionId || state.activeSessionId);
+  const openFile = useOpenChatFileRef();
+  return useCallback((image: GeneratedImageRef): LocalImageViewerItem => ({
+    kind: "local",
+    key: image.path,
+    label: t("settings.generatedImage", { index: image.index + 1 }),
+    thumbnailText: String(image.index + 1),
+    path: image.path,
+    mimeType: image.mimeType,
+    downloadName: (dataUrl) => generatedImageDownloadName(dataUrl, image.index),
+    openInSidePanel: () => void openFile(image.path),
+    reveal: () => {
+      void api.fsReveal(image.path, sessionId).catch(() => {
+        useAppStore.getState().showToast(t("settings.imageRevealFailed"), { variant: "error" });
+      });
+    },
+  }), [openFile, sessionId, t]);
+}
 
 function ImageResult({
   path,
@@ -55,10 +83,19 @@ function ImageResult({
 }
 
 export function GeneratedImages({ message }: { message: UiMessage }) {
+  return (
+    <ReferencedImageScope>
+      <GeneratedImageGallery message={message} />
+    </ReferencedImageScope>
+  );
+}
+
+function GeneratedImageGallery({ message }: { message: UiMessage }) {
   const { t } = useTranslation();
   const [viewerIndex, setViewerIndex] = useState<number | null>(null);
   const [selectedImageIndex, setSelectedImageIndex] = useState(0);
   const focusReturnRef = useRef<HTMLElement | null>(null);
+  const viewerItem = useGeneratedImageViewerItem();
   if (message.toolName !== "GenerateImages") return null;
   const payload = toolResultPayload(message);
   const record =
@@ -72,6 +109,7 @@ export function GeneratedImages({ message }: { message: UiMessage }) {
       ? [{ path: item.path, index, mimeType: typeof item.mimeType === "string" ? item.mimeType : undefined }]
       : [];
   });
+  const items = images.map(viewerItem);
   const selectedPosition = Math.min(selectedImageIndex, Math.max(0, images.length - 1));
   const selectedImage = images[selectedPosition];
   const needsSetup =
@@ -113,9 +151,9 @@ export function GeneratedImages({ message }: { message: UiMessage }) {
           {images.length > 1 ? (
             <nav className="generated-image-thumbnails" aria-label={t("chat.imagePreview.title")}>
               {images.map((image, position) => (
-                <GeneratedImageThumbnail
+                <ImageViewerThumbnail
                   key={`${image.index}:${image.path}`}
-                  image={image}
+                  item={items[position]}
                   selected={position === selectedPosition}
                   onSelect={() => setSelectedImageIndex(position)}
                   className="generated-image-thumb"
@@ -132,12 +170,15 @@ export function GeneratedImages({ message }: { message: UiMessage }) {
           <p key={index} role="status">
             {t("settings.imageGenerationFailed", { index: index + 1 })}{" "}
             {typeof item.errorCode === "string" ? item.errorCode : ""}
+            {typeof item.providerCode === "string" && ` · ${item.providerCode}`}
+            {typeof item.errorMessage === "string" && <> — <bdi>{item.errorMessage}</bdi></>}
           </p>
         );
       })}
       {viewerIndex !== null && images[viewerIndex] ? (
-        <GeneratedImageViewer
-          images={images}
+        <ImageViewer
+          items={items}
+          showThumbnails
           selectedIndex={viewerIndex}
           onSelect={(index) => {
             setViewerIndex(index);

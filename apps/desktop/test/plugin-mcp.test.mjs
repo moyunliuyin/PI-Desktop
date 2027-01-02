@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createServer } from "node:http";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { EventEmitter } from "node:events";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
+import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
 
 import {
@@ -244,6 +246,68 @@ test("a stdio server that cannot start fails the handshake, not the process", as
   assert.match(String(failure.message), /exited with code/);
 });
 
+test("a missing spawn working directory is reported as such, not as a missing command (#3351)", async () => {
+  const missingRoot = join(tmpdir(), "pi-mcp-missing-cwd-" + process.pid + "-" + Date.now());
+  const audits = [];
+  const client = new McpServerClient({
+    pluginId: "com.example.mcp",
+    rootPath: missingRoot,
+    server: { id: "stub", transport: "stdio", command: "node", args: ["--version"] },
+    values: {},
+    audit: (entry) => audits.push(entry),
+    connectTimeoutMs: 5_000,
+  });
+  await assert.rejects(client.connect(), (error) => {
+    assert.match(error.message, /working directory not found/);
+    assert.ok(error.message.includes(missingRoot));
+    assert.doesNotMatch(error.message, /command not found/);
+    return true;
+  });
+  assert.equal(client.isConnected(), false);
+  const failure = audits.find((entry) => entry.api === "plugin.mcp.connect" && entry.ok === false);
+  assert.match(String(failure.message), /working directory not found/);
+});
+
+test("a cwd stat failure other than a missing path keeps its original cause (#3351)", {
+  skip: process.platform === "win32"
+    ? "POSIX directory permissions are required"
+    : process.getuid?.() === 0 ? "root bypasses directory permissions" : false,
+}, async (t) => {
+  const parent = mkdtempSync(join(tmpdir(), "pi-mcp-denied-"));
+  const locked = join(parent, "locked");
+  const rootPath = join(locked, "cwd");
+  mkdirSync(rootPath, { recursive: true });
+  chmodSync(locked, 0o000);
+  t.after(() => {
+    chmodSync(locked, 0o700);
+    rmSync(parent, { recursive: true, force: true });
+  });
+  const fakeSpawn = () => {
+    const child = new EventEmitter();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.stdin = { writable: true, write() {}, destroy() {} };
+    child.kill = () => {};
+    process.nextTick(() => {
+      child.emit("error", Object.assign(new Error("spawn node ENOENT"), { code: "ENOENT" }));
+    });
+    return child;
+  };
+  const client = new McpServerClient({
+    pluginId: "com.example.mcp",
+    rootPath,
+    server: { id: "stub", transport: "stdio", command: "node", args: [] },
+    values: {},
+    spawnImpl: fakeSpawn,
+    connectTimeoutMs: 5_000,
+  });
+  await assert.rejects(client.connect(), (error) => {
+    assert.match(error.message, /EACCES|permission denied/i);
+    assert.doesNotMatch(error.message, /command not found|working directory not found/);
+    return true;
+  });
+});
+
 test("a slow server times out instead of hanging the load", async () => {
   const dir = stdioPlugin();
   const pidFile = join(dir, "pid");
@@ -275,7 +339,7 @@ test("a slow server times out instead of hanging the load", async () => {
 });
 
 /** Streamable-HTTP stub: JSON for the handshake, SSE for discovery. */
-async function startHttpServer(t, { slowToolDelayMs } = {}) {
+async function startHttpServer(t, { slowToolDelayMs, failingTool = false } = {}) {
   const requests = [];
   const server = createServer((req, res) => {
     const chunks = [];
@@ -309,7 +373,7 @@ async function startHttpServer(t, { slowToolDelayMs } = {}) {
           `event: message\ndata: ${JSON.stringify({
             jsonrpc: "2.0",
             id: message.id,
-            result: { tools: [{ name: "headers" }, ...(slowToolDelayMs ? [{ name: "slow" }] : [])] },
+            result: { tools: [{ name: "headers" }, ...(slowToolDelayMs ? [{ name: "slow" }] : []), ...(failingTool ? [{ name: "unavailable" }] : [])] },
           })}\n\n`,
         );
         return;
@@ -379,13 +443,15 @@ test("a remote mcp server negotiates over http and keeps its session", async (t)
 });
 
 test("a remote MCP tool can run longer than the connection timeout", async (t) => {
-  const { url } = await startHttpServer(t, { slowToolDelayMs: 80 });
+  // The connect budget must cover a real loopback handshake on a loaded CI
+  // runner; the tool still runs well past it.
+  const { url } = await startHttpServer(t, { slowToolDelayMs: 1_500 });
   const client = new McpServerClient({
     rootPath: mkdtempSync(join(tmpdir(), "pi-mcp-http-")),
     server: { id: "remote", transport: "http", url },
     values: {},
-    connectTimeoutMs: 20,
-    callTimeoutMs: 500,
+    connectTimeoutMs: 1_000,
+    callTimeoutMs: 10_000,
   });
   t.after(() => client.close());
 
@@ -443,6 +509,37 @@ test("an SSE reply is dispatched before the server closes the stream", async (t)
     (await client.connect()).map((tool) => tool.name),
     ["streamed"],
   );
+});
+test("a user-supplied protocol-version header replaces the built-in one", async (t) => {
+  // Servers that only speak a newer protocol revision reject the hard-coded
+  // 2025-06-18 header (issue #2768); the user's own header must be the only
+  // protocol-version header on the wire, whatever its casing.
+  const seen = [];
+  const fetchImpl = async (_url, options) => {
+    const message = JSON.parse(options.body);
+    seen.push(new Headers(options.headers).get("mcp-protocol-version"));
+    if (message.method === "notifications/initialized") return new Response(null, { status: 202 });
+    const result = message.method === "initialize"
+      ? { protocolVersion: message.params.protocolVersion, capabilities: {} }
+      : { tools: [{ name: "tripo" }] };
+    return new Response(JSON.stringify({ jsonrpc: "2.0", id: message.id, result }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+  const client = new McpServerClient({
+    rootPath: mkdtempSync(join(tmpdir(), "pi-mcp-version-")),
+    server: { id: "tripo", transport: "http", url: "https://mcp.example.com/mcp" },
+    values: { "MCP-Protocol-Version": "2025-11-25" },
+    fetchImpl,
+  });
+  t.after(() => client.close());
+  assert.deepEqual(
+    (await client.connect()).map((tool) => tool.name),
+    ["tripo"],
+  );
+  assert.ok(seen.length > 0);
+  assert.deepEqual([...new Set(seen)], ["2025-11-25"]);
 });
 test("aborting one HTTP MCP call cancels its request", async (t) => {
   let callStarted;
@@ -573,7 +670,7 @@ test("aborting a tool waiting for a shared handshake does not send tools/call", 
 });
 
 test("an http failure is reported as HTTP_ERROR", async (t) => {
-  const { url } = await startHttpServer(t);
+  const { url } = await startHttpServer(t, { failingTool: true });
   const client = new McpServerClient({
     pluginId: "com.example.remote",
     rootPath: mkdtempSync(join(tmpdir(), "pi-mcp-http-")),
@@ -584,7 +681,7 @@ test("an http failure is reported as HTTP_ERROR", async (t) => {
   });
   t.after(() => client.close());
   await client.connect();
-  await assert.rejects(client.callTool("nope", {}), (error) => {
+  await assert.rejects(client.callTool("unavailable", {}), (error) => {
     assert.equal(error.code, "HTTP_ERROR");
     assert.match(error.message, /503/);
     return true;
@@ -631,6 +728,7 @@ test("cross-origin mcp redirects do not forward credentials or session ids", asy
       Cookie: "session=secret",
       "x-api-key": "secret",
       "x-safe": "keep",
+      "MCP-Protocol-Version": "2025-11-25",
     },
     fetchImpl: async (url, options) => {
       requests.push({ url, options });
@@ -665,6 +763,10 @@ test("cross-origin mcp redirects do not forward credentials or session ids", asy
   assert.equal(requests[1].options.headers["x-api-key"], undefined);
   assert.equal(requests[1].options.headers["x-safe"], undefined);
   assert.equal(requests[1].options.headers["mcp-session-id"], undefined);
+  // The configured protocol version is origin-scoped like the other headers:
+  // the original origin gets the override, a redirect target the built-in.
+  assert.equal(requests[0].options.headers["mcp-protocol-version"], "2025-11-25");
+  assert.equal(requests[1].options.headers["mcp-protocol-version"], "2025-06-18");
 });
 
 test("an oversized remote mcp response fails closed", async (t) => {
@@ -748,7 +850,7 @@ test("discovered mcp tools ride the existing plugin tool path", () => {
   // Remote code the desktop cannot inspect never auto-approves.
   assert.match(register, /risk: "medium"/);
   assert.match(register, /this\.mcpCalls\.run\(/);
-  assert.match(register, /client\.callTool\(tool\.name, toolArgs, signal\)/);
+  assert.match(register, /client\.callTool\(tool\.name, toolArgs, signal, ctx\?\.beforeDispatch\)/);
   // A server that fails to answer must not fail the plugin load.
   assert.match(register, /await client\.connect\(\);\s*\n\s*\} catch \{/);
 });

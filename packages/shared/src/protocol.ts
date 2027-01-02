@@ -1,8 +1,17 @@
+export type ComposerReferenceRequest = {
+  requestId: string;
+  expiresAt: number;
+  pluginId: string;
+  sessionId: string;
+  label: string;
+  send: string;
+};
+
 export const PROTOCOL_VERSION = 11 as const;
-export const SCHEMA_VERSION = 36 as const;
+export const SCHEMA_VERSION = 46 as const;
 export const APP_ID = "net.aiuo.pi-desktop";
 export const APP_NAME = "PI-Desktop";
-export const APP_VERSION = "0.24.0";
+export const APP_VERSION = "0.26.0-beta.7";
 
 export const APP_MENU_COMMANDS = [
   "newTask",
@@ -75,6 +84,9 @@ export const IPC = {
     storageMigrate: "pi-desktop/storage/migrate",
     storageClearCache: "pi-desktop/storage/clearCache",
     storageRemoveBackup: "pi-desktop/storage/removeBackup",
+    browserCookiesStatus: "pi-desktop/browserCookies/status",
+    browserCookiesImport: "pi-desktop/browserCookies/import",
+    browserCookiesClear: "pi-desktop/browserCookies/clear",
     appGetVersion: "pi-desktop/app/getVersion",
     appOpenFeedback: "pi-desktop/app/openFeedback",
     appHealth: "pi-desktop/app/health",
@@ -191,6 +203,7 @@ export const IPC = {
     /** Deterministic first-prompt title for a session that is still untitled. */
     sessionDeriveTitle: "pi-desktop/session/deriveTitle",
     sessionConfigure: "pi-desktop/session/configure",
+    sessionConfigureModel: "pi-desktop/session/configureModel",
     sessionImportScan: "pi-desktop/session/importScan",
     sessionImportRun: "pi-desktop/session/importRun",
     modelConfigImportScan: "pi-desktop/modelConfig/importScan",
@@ -198,9 +211,6 @@ export const IPC = {
     sessionDeleteMessage: "pi-desktop/session/deleteMessage",
     sessionRetractPendingPrompt: "pi-desktop/session/retractPendingPrompt",
     sessionReplaceMessages: "pi-desktop/session/replaceMessages",
-    sessionSaveRevision: "pi-desktop/session/saveRevision",
-    sessionListRevisions: "pi-desktop/session/listRevisions",
-    sessionActivateRevision: "pi-desktop/session/activateRevision",
     sessionGetScratchPath: "pi-desktop/session/getScratchPath",
     sessionOpenScratchPath: "pi-desktop/session/openScratchPath",
     projectOpenFolder: "pi-desktop/project/openFolder",
@@ -213,7 +223,9 @@ export const IPC = {
     backgroundTasksList: "pi-desktop/backgroundTasks/list",
     backgroundTasksOutput: "pi-desktop/backgroundTasks/output",
     backgroundTasksStop: "pi-desktop/backgroundTasks/stop",
+    backgroundTasksStopSession: "pi-desktop/backgroundTasks/stopSession",
     backgroundTasksCancelContinuation: "pi-desktop/backgroundTasks/cancelContinuation",
+    subagentsList: "pi-desktop/subagents/list",
     configSyncConfigure: "pi-desktop/configSync/configure",
     configSyncTest: "pi-desktop/configSync/test",
     configSyncSyncNow: "pi-desktop/configSync/syncNow",
@@ -236,7 +248,6 @@ export const IPC = {
     projectMemoryGet: "pi-desktop/project/memory/get",
     projectMemorySave: "pi-desktop/project/memory/save",
     projectGroupList: "pi-desktop/project-group/list",
-    projectGroupCreateRemote: "pi-desktop/project-group/createRemote",
     projectGroupCreate: "pi-desktop/project-group/create",
     projectGroupRename: "pi-desktop/project-group/rename",
     projectGroupUpdate: "pi-desktop/project-group/update",
@@ -285,36 +296,39 @@ export const IPC = {
     modesSkills: "pi-desktop/modes/skills",
     modesSkillsOpen: "pi-desktop/modes/skills/open",
     /**
-     * List every paired remote `pi-host` this desktop knows, redacted so no
-     * device token reaches the renderer. See ADR 0286 (R2b pairing UX).
+     * The session's durable autonomous goal (issue #1995). `goals.changed`
+     * announces every committed goal write.
+     */
+    goalsGet: "pi-desktop/goals/get",
+    goalsStart: "pi-desktop/goals/start",
+    goalsUpdate: "pi-desktop/goals/update",
+    goalsSetStatus: "pi-desktop/goals/setStatus",
+    goalsClear: "pi-desktop/goals/clear",
+    /**
+     * List every paired RACP-WS Host this desktop knows, redacted so no
+     * device token reaches the renderer.
      */
     remoteHostList: "pi-desktop/remoteHost/list",
     /**
-     * Pair with a `pi-host` at `url` using a single-use `pairingToken`, mint
-     * a device token, persist it encrypted, and open the live connection.
+     * Pair with a RACP-WS Host (another PI-Desktop or `aiuo-host`) using an
+     * `aiuo://pair#...` Noise pairing code or a loopback URL + `ppt1.` token.
      */
     remoteHostPair: "pi-desktop/remoteHost/pair",
-    /** Close the live connection for `hostKey` and drop its persisted record. */
+    /** Update a paired Host's display label or endpoint address (keeping its pinned Host key). */
+    remoteHostUpdate: "pi-desktop/remoteHost/update",
+    /** Revoke (best-effort), close, and forget the paired Host for `hostKey`. */
     remoteHostRemove: "pi-desktop/remoteHost/remove",
-    /**
-     * Install and pair a `pi-host` on a machine the user reaches over SSH:
-     * upload the bootstrap script, download and verify the published bundle
-     * there, start the host, forward its loopback port, and exchange the
-     * pairing token (spec §5.2). Uses the user's own SSH keys; no credential
-     * crosses this channel.
-     */
-    remoteHostBootstrap: "pi-desktop/remoteHost/bootstrap",
     remoteHostReconnect: "pi-desktop/remoteHost/reconnect",
     remoteHostProjects: "pi-desktop/remoteHost/projects",
     remoteHostBrowseProjects: "pi-desktop/remoteHost/browseProjects",
     remoteHostRegisterProject: "pi-desktop/remoteHost/registerProject",
     remoteHostSessions: "pi-desktop/remoteHost/sessions",
     remoteHostCreateSession: "pi-desktop/remoteHost/createSession",
-    remoteHostSyncProviders: "pi-desktop/remoteHost/syncProviders",
     providersList: "pi-desktop/providers/list",
     providersReorder: "pi-desktop/providers/reorder",
     providersCreate: "pi-desktop/providers/create",
     providersUpdate: "pi-desktop/providers/update",
+    providersSetModelContextPercent: "pi-desktop/providers/setModelContextPercent",
     providersDelete: "pi-desktop/providers/delete",
     /**
      * Set or clear one provider's API key. Separate from `providersUpdate`
@@ -383,6 +397,7 @@ export const IPC = {
     pluginLauncherToggle: "pi-desktop/pluginLauncher/toggle",
     pluginLauncherDismiss: "pi-desktop/pluginLauncher/dismiss",
     pluginLauncherCatalog: "pi-desktop/pluginLauncher/catalog",
+    pluginLauncherIcon: "pi-desktop/pluginLauncher/icon",
     pluginLauncherOpenApp: "pi-desktop/pluginLauncher/openApp",
     /** Content-driven window height, measured by the panel itself. */
     pluginLauncherContentHeight: "pi-desktop/pluginLauncher/contentHeight",
@@ -412,6 +427,7 @@ export const IPC = {
      * The main process waits on this invoke to resolve the plugin's call.
      */
     pluginComposerSuggestionResult: "pi-desktop/plugin/composer/suggestionResult",
+    composerReferenceResult: "pi-desktop/plugin/composer/referenceResult",
     mcpList: "pi-desktop/mcp/list",
     mcpUpsert: "pi-desktop/mcp/upsert",
     mcpRemove: "pi-desktop/mcp/remove",
@@ -421,6 +437,7 @@ export const IPC = {
     mcpTest: "pi-desktop/mcp/test",
     mcpOauthStart: "pi-desktop/mcp/oauth/start",
     mcpOauthCancel: "pi-desktop/mcp/oauth/cancel",
+    mcpOauthRespond: "pi-desktop/mcp/oauth/respond",
     mcpImport: "pi-desktop/mcp/import",
     mcpImportScan: "pi-desktop/mcp/importScan",
     mcpImportRun: "pi-desktop/mcp/importRun",
@@ -443,6 +460,7 @@ export const IPC = {
     skillReveal: "pi-desktop/skill/reveal",
     subagentList: "pi-desktop/subagent/list",
     subagentCatalog: "pi-desktop/subagent/catalog",
+    subagentSkillPreview: "pi-desktop/subagent/skill-preview",
     subagentCreate: "pi-desktop/subagent/create",
     subagentUpdate: "pi-desktop/subagent/update",
     subagentRead: "pi-desktop/subagent/read",
@@ -512,12 +530,20 @@ export const IPC = {
     workPanelTabMenu: "pi-desktop/workPanel/tabMenu",
     traySetSessionPreferences: "pi-desktop/tray/setSessionPreferences",
     nativeMenuAction: "pi-desktop/menu/nativeAction",
+    expertsList: "pi-desktop/experts/list",
+    expertsResolve: "pi-desktop/experts/resolve",
+    expertsConfirmResolve: "pi-desktop/experts/confirmResolve",
+    expertsPendingConfirmations: "pi-desktop/experts/pendingConfirmations",
+    taskEnterPlan: "pi-desktop/task/enterPlan",
+    taskExitPlan: "pi-desktop/task/exitPlan",
+    taskStartGoal: "pi-desktop/task/startGoal",
   },
   event: {
     lanWebUiCatalogChanged: "pi-desktop/lan-webui/catalogChanged",
     /** LAN WebUI listener, pairing or device list changed; refetch the admin view. */
     lanWebUiChanged: "pi-desktop/lan-webui/changed",
     pluginChanged: "pi-desktop/event/pluginChanged",
+    pluginContextCardsChanged: "pi-desktop/plugin/contextCards/event/changed",
     /** Progress of an install or update, while it is still running. */
     pluginInstallProgress: "pi-desktop/plugin/event/installProgress",
     /** Host-originated app settings mutation (e.g. plugin `app.setTheme`). */
@@ -525,6 +551,8 @@ export const IPC = {
     configSyncChanged: "pi-desktop/configSync/event/changed",
     /** A chat-started background task started, exited, or was stopped. */
     backgroundTasksChanged: "pi-desktop/backgroundTasks/event/changed",
+    /** Live subagent registry state changed for a session. */
+    subagentsChanged: "pi-desktop/subagents/event/changed",
     /** What a running sync is doing, while it is still running. */
     configSyncProgress: "pi-desktop/configSync/event/progress",
     extensionsUiPrompt: "pi-desktop/extensions/event/uiPrompt",
@@ -534,6 +562,7 @@ export const IPC = {
     agentQueueChanged: "pi-desktop/agent/event/queueChanged",
     hostStatus: "pi-desktop/app/event/hostStatus",
     toast: "pi-desktop/app/event/toast",
+    providerContextChanged: "pi-desktop/provider/event/contextChanged",
     /**
      * The first plaintext hop to an endpoint the user typed, sent once and only
      * until the shell records `networkPolicy.insecureNoticeAcknowledged`. The
@@ -550,13 +579,17 @@ export const IPC = {
      * which session's panel takes the view.
      */
     pluginViewReveal: "pi-desktop/plugin/view/event/reveal",
+    pluginViewLayout: "pi-desktop/plugin/view/event/layout",
     /**
      * Ask the renderer to probe an empty composer, show a suggestion group,
      * or clear what it shows. The renderer answers probes and offers over
      * `pluginComposerSuggestionResult`.
      */
     pluginComposerSuggestion: "pi-desktop/plugin/composer/event/suggestion",
+    composerReference: "pi-desktop/plugin/composer/event/reference",
     composerFileLines: "pi-desktop/composer/event/fileLines",
+    /** A picked Browser element sent to the Composer (`BrowserElementAttachment`, #2393). */
+    composerBrowserElement: "pi-desktop/composer/event/browserElement",
     windowMaximized: "pi-desktop/window/event/maximized",
     windowFullScreen: "pi-desktop/window/event/fullscreen",
     windowWorkPanelResize: "pi-desktop/window/event/workPanelResize",
@@ -571,7 +604,10 @@ export const IPC = {
     notificationSound: "pi-desktop/notification/event/sound",
     plansChanged: "pi-desktop/plans/event/changed",
     modesChanged: "pi-desktop/modes/event/changed",
+    goalsChanged: "pi-desktop/goals/event/changed",
     modesCatalogChanged: "pi-desktop/modes/event/catalogChanged",
+    expertsChanged: "pi-desktop/experts/event/changed",
+    sessionTaskChanged: "pi-desktop/task/event/changed",
     todosChanged: "pi-desktop/todos/event/changed",
     providersOauth: "pi-desktop/providers/oauth/event",
     mcpOauth: "pi-desktop/mcp/oauth/event",

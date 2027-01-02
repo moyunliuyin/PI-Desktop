@@ -1,34 +1,38 @@
-import { useEffect, useRef, useState } from "react";
-import type {
-  AgentActivity,
-  SessionSummary,
-  UiMessage,
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  summarizeMessageUsage,
+  type AgentActivity,
+  type MessageUsage,
+  type SessionSummary,
+  type UiMessage,
 } from "@pi-desktop/shared";
 import { api } from "../../../lib/api";
+import { useElapsedClock } from "../../../hooks/use-elapsed-clock";
 import {
   calculateSessionTimingBreakdown,
   calculateSessionTiming,
   loadEarlierSessionTiming,
   type SessionTimingBreakdown,
   type SessionTiming,
-  type SessionTimingTotals,
+  type SessionHistoryTotals,
 } from "../../../lib/session-timing";
 import type { SessionHistoryWindow } from "../../../stores/app-state";
 
 type HistoryLoadState = {
   key: string;
   status: "loading" | "ready" | "error";
-  totals?: SessionTimingTotals;
+  totals?: SessionHistoryTotals;
 };
 
 type CachedSessionTiming = {
   key: string;
-  totals: SessionTimingTotals;
+  totals: SessionHistoryTotals;
 };
 
 const MAX_CACHED_SESSION_TIMINGS = 16;
 
 export type SessionTimingView = {
+  usage?: MessageUsage;
   timing?: SessionTiming;
   breakdown?: SessionTimingBreakdown;
   historyStatus: "loading" | "ready" | "error";
@@ -56,14 +60,7 @@ export function useSessionTiming({
   const historyKey = `${sessionId ?? ""}:${messageStart}:${session?.updatedAt ?? ""}`;
   const historyCache = useRef(new Map<string, CachedSessionTiming>());
   const [historyLoad, setHistoryLoad] = useState<HistoryLoadState>();
-  const [now, setNow] = useState(() => Date.now());
-
-  useEffect(() => {
-    if (!enabled) return;
-    setNow(Date.now());
-    const interval = window.setInterval(() => setNow(Date.now()), 1_000);
-    return () => window.clearInterval(interval);
-  }, [enabled]);
+  const now = useElapsedClock(enabled);
 
   useEffect(() => {
     if (!enabled || !sessionId || !hasMoreBefore || messageStart <= 0) return;
@@ -123,9 +120,13 @@ export function useSessionTiming({
       ? historyLoad.status
       : "loading";
   const earlierTotals =
-    historyStatus === "ready" && historyLoad?.key === historyKey
+    hasMoreBefore && historyStatus === "ready" && historyLoad?.key === historyKey
       ? historyLoad.totals
       : undefined;
+  const usage = useMemo(
+    () => enabled && historyStatus === "ready" ? summarizeMessageUsage(messages, earlierTotals?.usage) : undefined,
+    [enabled, historyStatus, messages, earlierTotals?.usage],
+  );
   const timing = enabled && session
     ? calculateSessionTiming({
         createdAt: session.createdAt,
@@ -148,5 +149,5 @@ export function useSessionTiming({
       })
     : undefined;
 
-  return { timing, breakdown, historyStatus };
+  return { timing, breakdown, historyStatus, usage };
 }

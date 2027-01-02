@@ -13,17 +13,23 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   useSyncExternalStore,
   type RefObject,
 } from "react";
+import { useTranslation } from "react-i18next";
+import { api } from "../../../../lib/api";
 import {
   useComposerAutocomplete,
   type AutocompleteItem,
+  type FileLoad,
 } from "../../../../hooks/use-composer-autocomplete";
 import { slotRegistry } from "../../../../plugins/renderer-slots/registry";
+import { demandKey } from "../../../../plugins/renderer-slots/demand";
+import { PLUGIN_COMPOSER_TRIGGERS } from "@pi-desktop/plugin-sdk";
 import { useAppStore } from "../../../../stores/app-store";
 import { createFileReference, isImageFilePath, nextChipToken } from "../editor";
 import type { ComposerFileReference } from "../model";
@@ -54,6 +60,7 @@ export type CompletionController = {
   highlight: number;
   setHighlight: (index: number) => void;
   truncated: boolean;
+  fileLoad?: Omit<FileLoad, "loadMore"> & { loadMore: (advance?: boolean) => void };
   noWorkspace: boolean;
   close: () => void;
 };
@@ -74,6 +81,7 @@ export function useComposerCompletions({
   applyEditorDraft,
   handleInput,
   invalidateComposerTransforms,
+  onActivateTaskChip,
 }: {
   value: string;
   cursor: number;
@@ -87,14 +95,29 @@ export function useComposerCompletions({
   applyEditorDraft: (text: string, references: ComposerFileReference[], caret: number) => void;
   handleInput: (source: string, caret: number, composing?: boolean) => string;
   invalidateComposerTransforms: () => void;
+  onActivateTaskChip?: (taskKind: "plan" | "goal", override: { value: string; cursor: number }) => void;
 }) {
   const host = useComposerAutocomplete({ value, cursor, composing, enabled, agentsEnabled, agentMode });
-  const { triggers } = useSyncExternalStore(
-    slotRegistry.subscribe,
-    slotRegistry.getSnapshot,
-    slotRegistry.getSnapshot,
+  const { t } = useTranslation();
+  const pendingFolder = useRef<{ path: string } | null>(null);
+  useLayoutEffect(() => () => {
+    pendingFolder.current = null;
+  }, [host.fileScope, host.open, referenceSessionId, value, cursor, composing, enabled]);
+  const triggers = useSyncExternalStore(
+    slotRegistry.subscribeTriggers,
+    slotRegistry.getTriggers,
+    slotRegistry.getTriggers,
   );
   const plugins = useAppStore((state) => state.plugins);
+  const { demand } = slotRegistry;
+  const waiting = useSyncExternalStore(demand.subscribe, demand.getSnapshot, demand.getSnapshot);
+  const symbols = useMemo(() => {
+    const owned = new Set(triggers.map((entry) => entry.trigger));
+    for (const symbol of PLUGIN_COMPOSER_TRIGGERS) {
+      if (waiting.has(demandKey("composerTrigger", symbol))) owned.add(symbol);
+    }
+    return owned;
+  }, [triggers, waiting]);
   const [typedValue, setTypedValue] = useState<string | null>(null);
   const [answer, setAnswer] = useState<PluginAnswer | null>(null);
   const [dismissedKey, setDismissedKey] = useState<string | null>(null);
@@ -104,9 +127,9 @@ export function useComposerCompletions({
   const liveMatch = useMemo(
     () =>
       enabled && value === typedValue
-        ? detectPluginTrigger(value, cursor, new Set(triggers.map((entry) => entry.trigger)))
+        ? detectPluginTrigger(value, cursor, symbols)
         : null,
-    [enabled, value, typedValue, cursor, triggers],
+    [enabled, value, typedValue, cursor, symbols],
   );
   const match = composing ? frozenRef.current : liveMatch;
   useEffect(() => {
@@ -114,7 +137,9 @@ export function useComposerCompletions({
   }, [composing, liveMatch]);
 
   const entry = match ? triggers.find((candidate) => candidate.trigger === match.trigger) : undefined;
-  const tokenKey = entry && match ? `${entry.id}:${match.tokenStart}` : null;
+  const activate = enabled && !composing && !entry && match ? waiting.get(demandKey("composerTrigger", match.trigger)) : undefined;
+  useEffect(() => { activate?.(); }, [activate]);
+  const tokenKey = entry && match ? `${entry.sequence}:${referenceSessionId}:${match.tokenStart}` : null;
   const requestKey = tokenKey && match ? `${tokenKey}:${match.query}` : null;
   const dismissed = tokenKey !== null && tokenKey === dismissedKey;
 
@@ -124,13 +149,14 @@ export function useComposerCompletions({
 
   useEffect(() => {
     if (!entry || !match || !requestKey || dismissed) return;
-    let current = true;
-    void askPluginTrigger(entry.items, match, entry.pluginId).then((rows) => {
-      if (current) setAnswer({ key: requestKey, rows });
+    const request = new AbortController();
+    void askPluginTrigger(
+      (input, signal) => entry.items({ ...input, sessionId: referenceSessionId || undefined }, signal),
+      match, entry.pluginId, undefined, request.signal,
+    ).then((rows) => {
+      if (!request.signal.aborted) setAnswer({ key: requestKey, rows });
     });
-    return () => {
-      current = false;
-    };
+    return () => request.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps -- requestKey names entry and match
   }, [requestKey, dismissed]);
 
@@ -154,12 +180,13 @@ export function useComposerCompletions({
 
   // A new query restarts keyboard navigation at the top hit.
   const itemsKey = `${host.mode}:${host.query}|${requestKey}`;
-  useEffect(() => {
+  useLayoutEffect(() => {
     setHighlight(0);
-  }, [itemsKey]);
+  }, [itemsKey, host.fileLoad?.revision]);
 
   const hostClose = host.close;
   const close = useCallback(() => {
+    pendingFolder.current = null;
     hostClose();
     if (tokenKey) setDismissedKey(tokenKey);
   }, [hostClose, tokenKey]);
@@ -173,12 +200,25 @@ export function useComposerCompletions({
     highlight: Math.min(highlight, Math.max(0, items.length - 1)),
     setHighlight,
     truncated: host.truncated,
+    fileLoad: host.fileLoad && {
+      ...host.fileLoad,
+      loadMore: (advance = false) => {
+        const count = host.fileLoad?.loadMore() ?? 0;
+        if (!count || !host.fileLoad) return;
+        const { insertAt } = host.fileLoad;
+        // Keep an already-highlighted directory or plugin row selected when
+        // new file matches are inserted immediately before it.
+        if (advance) setHighlight(insertAt);
+        else if (highlight >= insertAt) setHighlight(highlight + count);
+      },
+    },
     noWorkspace: host.noWorkspace,
     close,
   };
 
-  const acceptCompletion = (index: number) => {
+  const acceptCompletion = (index: number, browse = false) => {
     if (index >= hostItems.length) {
+      pendingFolder.current = null;
       const item = pluginItems[index - hostItems.length];
       if (!item || !match) return;
       invalidateComposerTransforms();
@@ -197,9 +237,41 @@ export function useComposerCompletions({
       );
       return;
     }
-    const result = host.accept(index);
+    const result = host.accept(index, browse);
     if (!result) return;
+    const path = result.directoryPath;
+    if (path && pendingFolder.current?.path === path) return;
+    pendingFolder.current = null;
     invalidateComposerTransforms();
+    if (result.taskChip && onActivateTaskChip) {
+      onActivateTaskChip(result.taskChip, { value: result.value, cursor: result.cursor });
+      return;
+    }
+    if (path) {
+      const references = fileReferencesRef.current;
+      const request = { path };
+      pendingFolder.current = request;
+      void api.fsResolveRef(path, referenceSessionId || undefined, { allowDirectory: true })
+        .catch(() => ({ match: null }))
+        .then(({ match }) => {
+          if (pendingFolder.current !== request) return;
+          pendingFolder.current = null;
+          if (references !== fileReferencesRef.current) return;
+          const validDirectory = match && (result.directoryAbsolute
+            ? match.root === "workspace" && match.target === "directory" && match.matchedBy === "exact-absolute"
+            : match.root === "workspace" && match.target === "directory" && match.projectRoot?.primary !== false &&
+              match.matchedBy === "exact-relative" && match.relativePath === path);
+          if (!match || !validDirectory) {
+            useAppStore.getState().showToast(t("chat.directoryUnavailable", { name: path }), { variant: "error" });
+            return;
+          }
+          const exists = references.some(reference => reference.kind === "directory" && reference.path === match.absolutePath);
+          const next = exists ? references : [...references,
+            createFileReference(match.absolutePath, undefined, referenceSessionId, { kind: "directory" })];
+          applyEditorDraft(result.value, next, result.cursor);
+        });
+      return;
+    }
     const mention = result.mention;
     if (mention) {
       const token = nextChipToken();

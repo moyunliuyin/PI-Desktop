@@ -4,8 +4,12 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } fro
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { IPC } from "@pi-desktop/shared";
+
 import { UserMcpRuntime, configurationChanged } from "../electron/main/user-mcp.ts";
 import { McpServerClient } from "../electron/main/plugin-mcp.ts";
+import { registerMcpIpc } from "../electron/main/ipc/mcp-ipc.ts";
+import { deferred, startSessionServer } from "./helpers/mcp-session-server.mjs";
 
 /**
  * A stdio MCP server small enough to read: it answers the handshake, advertises
@@ -122,6 +126,23 @@ function runtime(t, options = {}) {
   return instance;
 }
 
+test("PTC binds a discovered MCP tool to its server generation and project", async (context) => {
+  const instance = runtime(context);
+  const server = stubRecord(stubDir());
+  const project = projectDir();
+  instance.setRecords([server]);
+  const [tool] = await instance.toolsForProject(project);
+  instance.setRecords([{ ...server }]);
+  const call = projectPath => instance.callTool(tool.fullName, {}, projectPath, "ptc", tool.binding);
+  await call(project);
+  await assert.rejects(call(projectDir("other-project")), /unknown mcp tool/);
+  instance.setRecords([{ ...server, env: { STUB_TAG: "replacement" } }]);
+  const [replacement] = await instance.toolsForProject(project);
+  assert.notEqual(tool.binding, replacement.binding);
+  await assert.rejects(call(project), /unknown mcp tool/);
+  await instance.callTool(tool.fullName, {}, project, "ptc", replacement.binding);
+});
+
 test("a global server contributes mcp_-prefixed tools to any session", async (t) => {
   const dir = stubDir();
   const projectPath = projectDir();
@@ -180,6 +201,128 @@ test("a stdio server runs from and is reused only within its session workspace",
     { errorCode: "TOOL_NOT_FOUND" },
     "a tool advertised in one workspace must not be dispatched through another",
   );
+});
+
+test("remote projects run user stdio servers from home in isolated workspaces (#3351)", async (t) => {
+  const serverDir = stubDir();
+  const rt = runtime(t);
+  const remoteProject = "remote-project:0d6a3c4e-6f0e-4a4e-9c6d-2f1b8a2d9e11";
+  const otherRemote = "remote-project:7b1e2f3a-4c5d-4e6f-8a9b-0c1d2e3f4a5b";
+  const record = stubRecord(serverDir, { env: { STUB_REPORT_CWD: "1" } });
+  rt.setRecords([record], null);
+  rt.setRecords([record], remoteProject);
+  rt.setRecords([record], otherRemote);
+
+  const tools = await rt.toolsForProject(remoteProject);
+  assert.ok(tools.some((tool) => tool.fullName === "mcp_stub_cwd"));
+  const home = await rt.callTool("mcp_stub_cwd", {}, null);
+  const remoteResult = await rt.callTool("mcp_stub_cwd", {}, remoteProject);
+  const otherResult = await rt.callTool("mcp_stub_cwd", {}, otherRemote);
+  for (const result of [home, remoteResult, otherResult]) {
+    assert.equal(result.content[0].text.split("|")[0], realpathSync(homedir()));
+  }
+  const pid = (result) => result.content[0].text.split("|")[1];
+  assert.notEqual(pid(remoteResult), pid(home), "a remote project keeps its own connection");
+  assert.notEqual(pid(remoteResult), pid(otherResult), "remote projects never share connections");
+  assert.notEqual(pid(otherResult), pid(home), "another remote project keeps its own connection");
+  // A PTC binding from one remote project cannot dispatch through another.
+  await assert.rejects(
+    rt.callTool(tools[0].fullName, {}, otherRemote, "ptc", tools[0].binding),
+    { errorCode: "TOOL_NOT_FOUND" },
+  );
+  await rt.callTool(tools[0].fullName, {}, remoteProject, "ptc", tools[0].binding);
+});
+
+test("a server scoped to a remote project is active there and hidden elsewhere (#3351)", async (t) => {
+  const serverDir = stubDir();
+  const rt = runtime(t);
+  const remoteProject = "remote-project:0d6a3c4e-6f0e-4a4e-9c6d-2f1b8a2d9e11";
+  const otherRemote = "remote-project:7b1e2f3a-4c5d-4e6f-8a9b-0c1d2e3f4a5b";
+  const scoped = stubRecord(serverDir, { scope: { mode: "projects", projects: [remoteProject] } });
+  rt.setRecords([scoped], remoteProject);
+  rt.setRecords([], otherRemote);
+  rt.setRecords([], null);
+
+  assert.equal((await rt.toolsForProject(remoteProject)).length, 2);
+  assert.match(JSON.stringify(await rt.callTool("mcp_stub_lookup", {}, remoteProject)), /lookup/);
+  assert.deepEqual(await rt.toolsForProject(otherRemote), []);
+  assert.deepEqual(await rt.toolsForProject(null), []);
+  await assert.rejects(rt.callTool("mcp_stub_lookup", {}, otherRemote), { errorCode: "TOOL_NOT_FOUND" });
+  await assert.rejects(rt.callTool("mcp_stub_lookup", {}, null), { errorCode: "TOOL_NOT_FOUND" });
+});
+
+test("a remote server hidden by scope is refused even while its tool name is cached (#3351)", async (t) => {
+  const serverDir = stubDir();
+  const rt = runtime(t);
+  const remoteProject = "remote-project:0d6a3c4e-6f0e-4a4e-9c6d-2f1b8a2d9e11";
+  const otherRemote = "remote-project:7b1e2f3a-4c5d-4e6f-8a9b-0c1d2e3f4a5b";
+  rt.setRecords([stubRecord(serverDir)], remoteProject);
+  await rt.toolsForProject(remoteProject);
+  assert.equal(rt.hasTool("mcp_stub_lookup"), true);
+
+  rt.setRecords([stubRecord(serverDir, { scope: { mode: "projects", projects: [otherRemote] } })], remoteProject);
+  assert.equal(rt.hasTool("mcp_stub_lookup"), true, "the cached name survives as a routing hint");
+  assert.deepEqual(await rt.toolsForProject(remoteProject), []);
+  await assert.rejects(rt.callTool("mcp_stub_lookup", {}, remoteProject), (error) => {
+    assert.equal(error.errorCode, "TOOL_NOT_FOUND");
+    assert.match(error.message, /not active for this session/);
+    return true;
+  });
+});
+
+test("same-id project servers stay isolated across remote and home workspaces (#3351)", async (t) => {
+  const serverDir = stubDir();
+  const rt = runtime(t);
+  const remoteProject = "remote-project:0d6a3c4e-6f0e-4a4e-9c6d-2f1b8a2d9e11";
+  const otherRemote = "remote-project:7b1e2f3a-4c5d-4e6f-8a9b-0c1d2e3f4a5b";
+  const localProject = projectDir("local");
+  rt.setRecords([projectStubRecord(serverDir, remoteProject, { env: { STUB_TAG: "remote" } })], remoteProject);
+  rt.setRecords([projectStubRecord(serverDir, otherRemote, { env: { STUB_TAG: "other" } })], otherRemote);
+  rt.setRecords([projectStubRecord(serverDir, localProject, { env: { STUB_TAG: "local" } })], localProject);
+
+  assert.deepEqual(rt.listRecords(remoteProject).map((record) => record.projectPath), [remoteProject]);
+  assert.deepEqual(rt.listRecords(otherRemote).map((record) => record.projectPath), [otherRemote]);
+  assert.deepEqual(rt.listRecords(localProject).map((record) => record.projectPath), [localProject]);
+  for (const project of [remoteProject, otherRemote, localProject]) {
+    assert.equal((await rt.toolsForProject(project)).length, 2);
+  }
+  assert.match(JSON.stringify(await rt.callTool("mcp_stub_lookup", {}, remoteProject)), /remote:lookup/);
+  assert.match(JSON.stringify(await rt.callTool("mcp_stub_lookup", {}, otherRemote)), /other:lookup/);
+  assert.match(JSON.stringify(await rt.callTool("mcp_stub_lookup", {}, localProject)), /local:lookup/);
+
+  rt.setRecords([], remoteProject);
+  assert.deepEqual(await rt.toolsForProject(remoteProject), []);
+  assert.equal((await rt.toolsForProject(otherRemote)).length, 2);
+  assert.equal((await rt.toolsForProject(localProject)).length, 2);
+  await assert.rejects(rt.callTool("mcp_stub_lookup", {}, remoteProject), { errorCode: "TOOL_NOT_FOUND" });
+});
+
+test("a legacy remote path runs user stdio servers from home, not from that path (#3351)", async (t) => {
+  const serverDir = stubDir();
+  const rt = runtime(t);
+  const legacyRemote = "/srv/legacy-workspace";
+  rt.setRecords([stubRecord(serverDir, { env: { STUB_REPORT_CWD: "1" } })], null);
+  rt.setRecords([stubRecord(serverDir, { env: { STUB_REPORT_CWD: "1" } })], legacyRemote, { remote: true });
+
+  assert.equal(rt.isRemoteWorkspace(legacyRemote), true);
+  const tools = await rt.toolsForProject(legacyRemote);
+  assert.ok(tools.some((tool) => tool.fullName === "mcp_stub_cwd"));
+  const remoteResult = await rt.callTool("mcp_stub_cwd", {}, legacyRemote);
+  const homeResult = await rt.callTool("mcp_stub_cwd", {}, null);
+  assert.equal(remoteResult.content[0].text.split("|")[0], realpathSync(homedir()));
+  assert.equal(homeResult.content[0].text.split("|")[0], realpathSync(homedir()));
+  assert.notEqual(
+    remoteResult.content[0].text.split("|")[1],
+    homeResult.content[0].text.split("|")[1],
+    "a legacy remote identity never borrows the home workspace connection",
+  );
+  await rt.callTool(tools[0].fullName, {}, legacyRemote, "ptc", tools[0].binding);
+  // A later settings refresh without options keeps the workspace remote and
+  // its home spawn root.
+  rt.setRecords([stubRecord(serverDir, { env: { STUB_REPORT_CWD: "1" } })], legacyRemote);
+  assert.equal(rt.isRemoteWorkspace(legacyRemote), true);
+  const refreshed = await rt.callTool("mcp_stub_cwd", {}, legacyRemote);
+  assert.equal(refreshed.content[0].text.split("|")[0], realpathSync(homedir()));
 });
 
 test("the stdio connection cache stays bounded and evicted workspaces reconnect", async (t) => {
@@ -335,6 +478,96 @@ test("a disabled server contributes nothing and is never connected", async (t) =
 
   assert.deepEqual(await rt.toolsForProject("/repo"), []);
   assert.equal(rt.statusFor("stub").state, "idle");
+});
+
+/** A runtime whose clients never spawn: enough to exercise admission alone. */
+function fakeRuntime(t) {
+  const instance = new UserMcpRuntime({
+    createClient: () => ({
+      connect: async () => [{ name: "lookup" }],
+      callTool: async () => ({}),
+      getTools: () => [{ name: "lookup" }],
+      isConnected: () => true,
+      close: () => {},
+      ping: async () => {},
+    }),
+    connectTimeoutMs: 5_000,
+    callTimeoutMs: 5_000,
+  });
+  t.after(() => instance.disposeAll());
+  return instance;
+}
+
+test("servers beyond the active cap are flagged in statuses instead of dropped silently (#2734)", async (t) => {
+  const rt = fakeRuntime(t);
+  const servers = Array.from({ length: 17 }, (_, index) =>
+    stubRecord(stubDir(), { id: `server-${index}`, label: `Server ${index}`, transport: "http", url: "http://localhost/mcp" }),
+  );
+  rt.setRecords(servers);
+
+  const tools = await rt.toolsForProject(null);
+  assert.equal(tools.length, 16);
+
+  const statuses = rt.listStatuses(null);
+  const flagged = statuses.filter((status) => status.skippedOverCap).map((status) => status.serverId);
+  assert.deepEqual(flagged, ["server-16"]);
+  assert.equal(statuses.filter((status) => !status.skippedOverCap).length, 16);
+
+  // Other workspaces were never assembled, so none of their statuses is flagged.
+  assert.ok(rt.listStatuses("/other-repo").every((status) => !status.skippedOverCap));
+
+  // Freeing a slot by removing an admitted server readmits the skipped one:
+  // it contributes tools again and loses its flag.
+  rt.setRecords([...servers.slice(0, 15), servers[16]]);
+  const readmitted = await rt.toolsForProject(null);
+  assert.ok(readmitted.some((tool) => tool.fullName === "mcp_server_16_lookup"));
+  assert.ok(rt.listStatuses(null).every((status) => !status.skippedOverCap));
+});
+
+// The settings page can view a project other than the one open in the window;
+// over-cap admission is per workspace, so `mcp.list` must flag the queried
+// project's servers, not the open workspace's (#2734).
+test("mcp.list reports over-cap flags for the queried project, not the open workspace (#2734)", async (t) => {
+  const rt = fakeRuntime(t);
+  const servers = Array.from({ length: 17 }, (_, index) =>
+    stubRecord(stubDir(), { id: `server-${index}`, label: `Server ${index}`, transport: "http", url: "http://localhost/mcp" }),
+  );
+  const viewed = projectDir("viewed");
+  const open = projectDir("open");
+  const handlers = new Map();
+  registerMcpIpc({
+    registrar: { handle: (channel, handler) => handlers.set(channel, handler) },
+    getHost: () => ({ call: async () => ({ servers }) }),
+    userMcp: rt,
+    currentWorkspacePath: () => open,
+    refreshUserMcp: async (projectPath) => {
+      rt.setRecords(servers, projectPath ?? null);
+      return servers;
+    },
+    describeError: (error) => error.message,
+    sendToRenderer: () => {},
+    searchMcpMarket: async () => ({ entries: [] }),
+  });
+
+  // The real flow refreshes a workspace's list before assembling its session.
+  rt.setRecords(servers, viewed);
+  await rt.toolsForProject(viewed);
+
+  const originalRefresh = rt.refreshStatuses;
+  rt.refreshStatuses = () => assert.fail("picker must not refresh server connections");
+  const catalog = await handlers.get(IPC.invoke.mcpList)({ projectPath: viewed, catalogOnly: true });
+  assert.equal(catalog.servers.length, 17);
+  assert.ok(catalog.statuses.some(status => status.skippedOverCap));
+  rt.refreshStatuses = originalRefresh;
+  const viewedList = await handlers.get(IPC.invoke.mcpList)({ projectPath: viewed });
+  const viewedStatuses = viewedList.statuses.filter((status) => status.skippedOverCap).map((status) => status.serverId);
+  assert.deepEqual(viewedStatuses, ["server-16"]);
+
+  // The same servers queried without a project read the open workspace, whose
+  // last assembly never skipped anything.
+  const openList = await handlers.get(IPC.invoke.mcpList)({});
+  assert.equal(openList.statuses.length, 17);
+  assert.ok(openList.statuses.every((status) => !status.skippedOverCap));
 });
 
 // Scope has to hold at dispatch too: a session assembled before the user
@@ -1013,4 +1246,230 @@ test("custom timeoutSeconds overrides default connect and call timeouts on clien
   assert.equal(createdConfig.connectTimeoutMs, 45_000);
   assert.equal(createdConfig.callTimeoutMs, 100_000);
   assert.equal(createdConfig.discoveryTimeoutMs, 45_000);
+});
+
+
+function sessionHttpRuntime(t, fixture, options = {}) {
+  const clients = [];
+  const rt = new UserMcpRuntime({ createClient: (config) => {
+    const client = new McpServerClient({ ...config, connectTimeoutMs: 1_000, callTimeoutMs: 2_000, ...options });
+    clients.push(client);
+    return client;
+  } });
+  const record = {
+    id: "expired", label: "Expired HTTP", transport: "http", url: fixture.url,
+    enabled: true, scope: { mode: "global", projects: [] }, level: "global",
+  };
+  rt.setRecords([record], "/repo");
+  t.after(() => rt.disposeAll());
+  return { rt, record, clients };
+}
+
+test("HTTP session recovery refreshes the runtime's status and newly discovered names", async (t) => {
+  const fixture = await startSessionServer(t);
+  const { rt } = sessionHttpRuntime(t, fixture);
+  await rt.toolsForProject("/repo");
+  await rt.callTool("mcp_expired_echo", {}, "/repo");
+  fixture.expire();
+  fixture.tools = [{ name: "echo" }, { name: "new_tool" }];
+  await assert.rejects(rt.callTool("mcp_expired_echo", {}, "/repo"), { status: 404 });
+  await rt.callTool("mcp_expired_new_tool", {}, "/repo");
+  const status = rt.statusFor("expired");
+  assert.equal(status.state, "ready");
+  assert.equal(status.toolCount, 2);
+  assert.deepEqual(status.toolNames, ["echo", "new_tool"]);
+  assert.equal(rt.hasTool("mcp_expired_new_tool"), true);
+  assert.equal(fixture.executions.length, 2);
+});
+
+test("a removed tool still refreshes the recovered HTTP catalog and is not replayed", async (t) => {
+  const fixture = await startSessionServer(t);
+  const { rt } = sessionHttpRuntime(t, fixture);
+  await rt.toolsForProject("/repo");
+  fixture.expire();
+  fixture.tools = [{ name: "replacement" }];
+  await assert.rejects(rt.callTool("mcp_expired_echo", {}, "/repo"), { code: "HTTP_ERROR", status: 404 });
+  assert.equal(rt.statusFor("expired").state, "ready");
+  assert.deepEqual(rt.statusFor("expired").toolNames, ["replacement"]);
+  assert.equal(rt.hasTool("mcp_expired_replacement"), true);
+  assert.equal(fixture.executions.length, 0);
+});
+
+test("failed HTTP session recovery stays failed for assembly but a later tool call can recover", async (t) => {
+  const fixture = await startSessionServer(t);
+  const { rt } = sessionHttpRuntime(t, fixture);
+  await rt.toolsForProject("/repo");
+  fixture.expire();
+  fixture.initializeStatus = 503;
+  await assert.rejects(rt.callTool("mcp_expired_echo", {}, "/repo"), { status: 503 });
+  assert.equal(rt.statusFor("expired").state, "failed");
+  assert.equal(rt.statusFor("expired").toolCount, 0);
+  assert.equal(rt.statusFor("expired").authRequired, false);
+  assert.deepEqual(await rt.toolsForProject("/repo"), []);
+  fixture.initializeStatus = 200;
+  await rt.callTool("mcp_expired_echo", {}, "/repo");
+  assert.equal(rt.statusFor("expired").state, "ready");
+  assert.equal(fixture.executions.length, 1);
+});
+
+test("a second runtime call during HTTP session recovery awaits the same discovered catalog", { timeout: 5_000 }, async (t) => {
+  const fixture = await startSessionServer(t);
+  const { rt } = sessionHttpRuntime(t, fixture);
+  await rt.toolsForProject("/repo");
+  fixture.expire();
+  const opening = deferred();
+  const release = deferred();
+  fixture.onRequest = async ({ message }) => {
+    if (message.method !== "initialize") return false;
+    opening.resolve();
+    await release.promise;
+    return false;
+  };
+  const first = rt.callTool("mcp_expired_echo", { first: true }, "/repo");
+  await opening.promise;
+  const second = rt.callTool("mcp_expired_echo", { second: true }, "/repo");
+  const results = Promise.allSettled([first, second]);
+  release.resolve();
+  const [original, newcomer] = await results;
+  assert.equal(original.status, "rejected");
+  assert.equal(original.reason.status, 404);
+  assert.equal(newcomer.status, "fulfilled");
+  assert.equal(fixture.requests.filter(({ message }) => message.method === "initialize").length, 2);
+  assert.equal(fixture.executions.length, 1);
+  assert.equal(rt.statusFor("expired").state, "ready");
+});
+
+for (const change of ["disabled", "configuration", "scope", "dispose"]) {
+  test(`HTTP recovery cannot dispatch after runtime ${change} changes`, { timeout: 5_000 }, async (t) => {
+    const fixture = await startSessionServer(t);
+    const { rt, record } = sessionHttpRuntime(t, fixture);
+    await rt.toolsForProject("/repo");
+    fixture.expire();
+    const opening = deferred();
+    const release = deferred();
+    fixture.onRequest = async ({ message }) => {
+      if (message.method !== "initialize") return false;
+      opening.resolve();
+      await release.promise;
+      return false;
+    };
+    const rejected = assert.rejects(rt.callTool("mcp_expired_echo", {}, "/repo"), (error) => {
+      assert.ok(["UNAVAILABLE", "TOOL_NOT_FOUND"].includes(error.code ?? error.errorCode));
+      return true;
+    });
+    await opening.promise;
+    if (change === "dispose") rt.disposeAll();
+    else rt.setRecords([{
+      ...record,
+      ...(change === "disabled" ? { enabled: false } : {}),
+      ...(change === "configuration" ? { url: fixture.url + "?changed=1" } : {}),
+      ...(change === "scope" ? { scope: { mode: "projects", projects: ["/other"] } } : {}),
+    }], "/repo");
+    release.resolve();
+    await rejected;
+    assert.equal(fixture.executions.length, 0);
+    assert.equal(fixture.requests.filter(({ message }) => message.method === "tools/call").length, 1);
+    if (change === "dispose") assert.equal(rt.hasTool("mcp_expired_echo"), false);
+  });
+}
+
+
+test("a late settings ping cannot mark a freshly recovered HTTP session failed", { timeout: 5_000 }, async (t) => {
+  const fixture = await startSessionServer(t);
+  const { rt } = sessionHttpRuntime(t, fixture);
+  await rt.toolsForProject("/repo");
+  const pingSent = deferred();
+  const release = deferred();
+  fixture.onRequest = async ({ message }) => {
+    if (message.method !== "ping") return false;
+    pingSent.resolve();
+    await release.promise;
+    return false;
+  };
+  const probe = rt.refreshStatuses("/repo");
+  await pingSent.promise;
+  fixture.expire();
+  await assert.rejects(rt.callTool("mcp_expired_echo", {}, "/repo"), { status: 404 });
+  release.resolve();
+  await probe;
+  assert.equal(rt.statusFor("expired").state, "ready");
+  await rt.callTool("mcp_expired_echo", {}, "/repo");
+  assert.equal(fixture.requests.filter(({ message }) => message.method === "initialize").length, 2);
+});
+
+
+test("a session-expired probe before a pending call's 404 cannot pin recovery as failed", { timeout: 5_000 }, async (t) => {
+  const fixture = await startSessionServer(t);
+  const { rt } = sessionHttpRuntime(t, fixture);
+  await rt.toolsForProject("/repo");
+  const callSent = deferred();
+  const release = deferred();
+  fixture.onRequest = async ({ message, headers }) => {
+    if (message.method !== "tools/call" || headers["mcp-session-id"] !== "session-1") return false;
+    callSent.resolve();
+    await release.promise;
+    return false;
+  };
+  fixture.expire();
+  fixture.tools = [{ name: "echo" }, { name: "new_tool" }];
+  const pending = rt.callTool("mcp_expired_echo", {}, "/repo");
+  const rejected = assert.rejects(pending, { status: 404 });
+  await callSent.promise;
+  await rt.refreshStatuses("/repo");
+  release.resolve();
+  await rejected;
+  assert.equal(rt.statusFor("expired").state, "ready");
+  assert.equal(rt.statusFor("expired").toolCount, 2);
+  assert.equal(rt.hasTool("mcp_expired_new_tool"), true);
+  assert.equal((await rt.toolsForProject("/repo")).length, 2);
+  assert.equal(fixture.requests.filter(({ message }) => message.method === "initialize").length, 2);
+});
+
+for (const interruption of ["cancel", "timeout"]) {
+  test(`catalog assembly adopts the background recovery after its caller's ${interruption}`, { timeout: 5_000 }, async (t) => {
+    const fixture = await startSessionServer(t);
+    const { rt, clients } = sessionHttpRuntime(t, fixture, interruption === "timeout" ? { callTimeoutMs: 40 } : {});
+    await rt.toolsForProject("/repo");
+    fixture.expire();
+    fixture.tools = [{ name: "echo" }, { name: "new_tool" }];
+    const opening = deferred();
+    const release = deferred();
+    fixture.onRequest = async ({ message }) => {
+      if (message.method !== "initialize") return false;
+      opening.resolve();
+      await release.promise;
+      return false;
+    };
+    const pending = rt.callTool("mcp_expired_echo", {}, "/repo", "cancelled-session");
+    const rejected = assert.rejects(pending, { code: interruption === "cancel" ? "TOOL_ABORTED" : "TIMEOUT" });
+    await opening.promise;
+    if (interruption === "cancel") rt.cancelSessionCalls("cancelled-session");
+    await rejected;
+    const backgroundHandshake = clients[0].connect();
+    release.resolve();
+    await backgroundHandshake;
+    const descriptors = await rt.toolsForProject("/repo");
+    assert.deepEqual(descriptors.map(({ toolName }) => toolName), ["echo", "new_tool"]);
+    assert.equal(rt.hasTool("mcp_expired_new_tool"), true);
+    assert.deepEqual(rt.statusFor("expired").toolNames, ["echo", "new_tool"]);
+    await rt.callTool("mcp_expired_new_tool", { afterInterruption: true }, "/repo");
+    assert.equal(fixture.executions.length, 1);
+    assert.equal(fixture.requests.filter(({ message }) => message.method === "initialize").length, 2);
+  });
+}
+
+
+test("a standalone expired-session probe returns idle and permits catalog rediscovery", async (t) => {
+  const fixture = await startSessionServer(t);
+  const { rt } = sessionHttpRuntime(t, fixture);
+  await rt.toolsForProject("/repo");
+  fixture.expire();
+  const [status] = await rt.refreshStatuses("/repo");
+  assert.equal(status.state, "idle");
+  assert.equal(status.toolCount, 0);
+  assert.equal(status.authRequired, false);
+  assert.equal((await rt.toolsForProject("/repo")).length, 1);
+  assert.equal(rt.statusFor("expired").state, "ready");
+  assert.equal(fixture.requests.filter(({ message }) => message.method === "initialize").length, 2);
+  assert.equal(fixture.executions.length, 0);
 });

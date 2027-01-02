@@ -12,12 +12,6 @@ import * as pluginViewScope from "../electron/main/plugin-view-scope.ts";
 
 /** Load the real main-process registration function with unrelated hosts stubbed. */
 function loadPluginUiIpc({ gateFactory = () => () => ({ ignored: false }) } = {}) {
-  const file = new URL("../electron/main/ipc/plugin-ui-ipc.ts", import.meta.url);
-  const { outputText } = ts.transpileModule(fs.readFileSync(file, "utf8"), {
-    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
-    fileName: file.pathname,
-  });
-  const module = { exports: {} };
   const dependencies = {
     "node:fs": { existsSync: () => true },
     "node:path": { join: (...parts) => parts.join("/") },
@@ -44,15 +38,28 @@ function loadPluginUiIpc({ gateFactory = () => () => ({ ignored: false }) } = {}
      */
     "./plugin-launcher-ipc": { normalizeLauncherLaunch },
   };
-  new Function("require", "exports", "module", outputText)(
-    (id) => {
-      assert.ok(Object.hasOwn(dependencies, id), `unexpected plugin UI dependency: ${id}`);
-      return dependencies[id];
-    },
-    module.exports,
-    module,
-  );
-  return module.exports.registerPluginUiIpc;
+  const load = (path) => {
+    const file = new URL(path, import.meta.url);
+    const { outputText } = ts.transpileModule(fs.readFileSync(file, "utf8"), {
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
+      fileName: file.pathname,
+    });
+    const module = { exports: {} };
+    new Function("require", "exports", "module", outputText)(
+      (id) => {
+        assert.ok(Object.hasOwn(dependencies, id), `unexpected plugin UI dependency: ${id}`);
+        return dependencies[id];
+      },
+      module.exports,
+      module,
+    );
+    return module.exports;
+  };
+  // The view list is the shipped one, over the same stubs.
+  dependencies["./plugin-view-host"] = dependencies["../plugin-view-host"];
+  dependencies["./plugin-view-scope"] = pluginViewScope;
+  dependencies["../plugin-view-catalog"] = load("../electron/main/plugin-view-catalog.ts");
+  return load("../electron/main/ipc/plugin-ui-ipc.ts").registerPluginUiIpc;
 }
 
 test("File Manager view capabilities survive Host unavailability without a registry query on open", async () => {
@@ -255,6 +262,7 @@ test("only the main shell can settle suggestion probes, without forwarding malfo
   const answers = [];
   const handlers = new Map();
   loadPluginUiIpc()({
+    plugins: { setServices() {} },
     registrar: {
       handle() {},
       handleWithEvent: (channel, handler) => handlers.set(channel, handler),
@@ -282,6 +290,7 @@ test("only the main shell's top frame can redeem a File Manager drag", async () 
   const sender = { id: 1, mainFrame };
   const redeemed = [];
   loadPluginUiIpc()({
+    plugins: { setServices() {} },
     registrar: {
       handle() {},
       handleWithEvent: (channel, handler) => handlers.set(channel, handler),
@@ -375,4 +384,37 @@ test("view open addresses the page the view's scope names and keeps sidebar page
     open({ pluginId: "test.scope", viewId: "trace", sessionId: "remote:device:s9" }),
     /INVALID_ARGUMENT/,
   );
+});
+
+
+test("view open identities cross the actual handler without weakening authority checks", async () => {
+  const handlers = new Map(), opened = [];
+  const plugin = { path: "/plugin", permissions: new Set(["ui.view"]), manifest: {
+    contributes: { views: [{ id: "manager", entry: "view.html" }] },
+  } };
+  let active = true;
+  loadPluginUiIpc()({
+    registrar: shellRegistrar(handlers), plugins: { getLoaded: () => plugin },
+    pluginViews: { open: request => opened.push(request) },
+    pluginActiveInProject: () => active, currentWorkspacePath: () => "/work/a",
+    getUpdaterLocale: () => "en", getPluginPanelTheme: () => "dark",
+  });
+  const open = handlers.get(IPC.invoke.pluginViewOpen);
+  const request = { pluginId: "pi.file-manager", viewId: "manager", location: "计划 #?&.md" };
+  await open(request);
+  assert.equal(opened.at(-1).requestId, undefined);
+  await open({ ...request, requestId: "a".repeat(256), restoreOnly: true });
+  assert.equal(opened.at(-1).requestId.length, 256);
+  assert.equal(opened.at(-1).restoreOnly, true);
+  assert.equal(opened.at(-1).location, request.location);
+  for (const requestId of [null, 1, {}, [], "", "  ", "a".repeat(257)]) {
+    await assert.rejects(open({ ...request, requestId }), /INVALID_ARGUMENT/);
+  }
+  await assert.rejects(open({ ...request, restoreOnly: "true" }), /INVALID_ARGUMENT/);
+  assert.equal(opened.length, 2);
+  plugin.permissions.delete("ui.view");
+  await assert.rejects(open({ ...request, requestId: "valid" }), /PERMISSION_DENIED/);
+  plugin.permissions.add("ui.view"); active = false;
+  await assert.rejects(open({ ...request, requestId: "valid" }), /not active/);
+  assert.equal(opened.length, 2);
 });
